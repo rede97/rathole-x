@@ -11,8 +11,8 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use tracing::warn;
 
-use crate::cli::{InstallArgs, UninstallArgs};
 use crate::config_edit::ServiceRole;
+use crate::platform::InstalledService;
 
 /// Directory holding the generated unit files.
 const UNIT_DIR: &str = "/etc/systemd/system";
@@ -62,11 +62,7 @@ fn exec_path_arg(path: &Path) -> Result<String> {
         .to_str()
         .ok_or_else(|| anyhow!("path {} is not valid UTF-8", path.display()))?;
     if s.contains('"') || s.contains('\\') {
-        bail!(
-            "cannot embed path `{}` in a systemd unit; move the file to a \
-             path without quotes or backslashes",
-            s
-        );
+        bail!("cannot embed path `{s}` in a systemd unit; move the file to a path without quotes or backslashes");
     }
     if s.chars().any(char::is_whitespace) {
         Ok(format!("\"{}\"", s))
@@ -75,7 +71,6 @@ fn exec_path_arg(path: &Path) -> Result<String> {
     }
 }
 
-/// Render the unit file contents. Pure function for testability.
 /// Render the unit file contents. The daemon gets only the identity and
 /// capability it needs: configuration reads and optional binding below 1024.
 fn render_unit(exe: &Path, config: &Path) -> Result<String> {
@@ -109,16 +104,17 @@ fn render_unit(exe: &Path, config: &Path) -> Result<String> {
     ))
 }
 
-/// Find an existing unit file for `name` under either role. The role stored
-/// in the config may be stale (hand-edited after install).
-fn existing_unit(name: &str) -> Option<String> {
-    for role in [ServiceRole::Client, ServiceRole::Server] {
-        let unit = unit_name(role, name);
-        if unit_path(&unit).exists() {
-            return Some(unit);
-        }
-    }
-    None
+fn registered_config(unit: &str) -> Option<&Path> {
+    let arg = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))?
+        .strip_prefix(super::INSTALLED_BINARY)?
+        .strip_prefix(" run --config ")?;
+    super::registered_config_path(arg, '"')
+}
+
+pub(super) fn installed_services() -> Result<Vec<InstalledService>> {
+    super::read_registrations(UNIT_DIR, ".service", registered_config)
 }
 
 // ---------------------------------------------------------------------------
@@ -126,40 +122,15 @@ fn existing_unit(name: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// CLI flow for `service install`: write a restricted unit and start it.
-pub(crate) fn install_service(
-    args: &InstallArgs,
-    role: ServiceRole,
-    name: &str,
-    config_path: &Path,
-) -> Result<()> {
-    if args.allow_user_config {
-        bail!("--allow-user-config is unsafe for Linux managed services and is not supported");
-    }
+pub(crate) fn install_service(role: ServiceRole, name: &str, config_path: &Path) -> Result<()> {
     let unit = unit_name(role, name);
-    println!("Installing {} service '{}':", role.key(), name);
-    println!("  Service:     {}", unit);
-    println!("  Config:      {}", config_path.display());
-    println!("  Access:      root-managed config; edits require sudo");
-    println!(
-        "  Runtime:     {} (CAP_NET_BIND_SERVICE only)",
-        super::SERVICE_ACCOUNT
-    );
-    println!("  Auto start:  enabled (boot)");
+    super::print_install_plan(role, name, &unit, config_path, "enabled (boot)");
 
-    super::ensure_root()?;
     if unit_path(&unit).exists() {
-        bail!(
-            "service '{}' already exists; run `rathole-x service uninstall --yes --name {}` first",
-            unit,
-            name
-        );
+        bail!("service '{unit}' already exists; run `rathole-x service uninstall --yes --name {name}` first");
     }
 
-    super::ensure_service_account()?;
-    super::write_version_stamp(config_path)?;
-    super::secure_managed_config(&crate::config_edit::version_path(config_path))?;
-    super::secure_managed_config(config_path)?;
-    let exe = super::deploy_binary()?;
+    let exe = super::prepare_install(config_path)?;
     let content = render_unit(&exe, config_path)?;
     let upath = unit_path(&unit);
     std::fs::write(&upath, content)
@@ -168,72 +139,24 @@ pub(crate) fn install_service(
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", unit.as_str()])?;
 
-    println!("Service '{}' installed and started", unit);
-    println!(
-        "Run `rathole-x status --name {}` to inspect, `rathole-x config add --name {} ...` to configure (hot-reloaded).",
-        name, name
-    );
+    super::print_installed(&unit, name);
     Ok(())
 }
 
-/// CLI flow for `service uninstall`: stop and disable the unit, remove it
-/// and reload systemd. The config is kept unless `--purge` (then left owned
-/// by the invoking sudo user). When the service is already gone the leftover
-/// files are removed without root, mirroring Windows.
-pub(crate) fn uninstall_service(args: &UninstallArgs, config_path: &Path) -> Result<()> {
-    let name = config_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default")
-        .to_string();
-
-    println!("Uninstalling service '{}':", name);
-    if args.purge {
-        println!("  Config:      will be removed ({})", config_path.display());
-    } else {
-        println!("  Config:      will be kept ({})", config_path.display());
-    }
-
-    match existing_unit(&name) {
-        Some(unit) => {
-            super::ensure_root()?;
-            // Best-effort: a failed/inactive unit must not block removal.
-            let _ = try_systemctl(&["disable", "--now", unit.as_str()]);
-            let upath = unit_path(&unit);
-            std::fs::remove_file(&upath)
-                .with_context(|| format!("failed to remove unit file {}", upath.display()))?;
-            run_systemctl(&["daemon-reload"])?;
-        }
-        None => {
-            println!(
-                "Service '{}' is not installed; cleaning up leftover files.",
-                name
-            );
-        }
-    }
-
-    super::remove_service_files(config_path, args.purge)?;
-
-    println!("Service '{}' stopped and removed", name);
-    if args.purge {
-        println!("  Config:      removed ({})", config_path.display());
-    } else {
-        println!(
-            "  Config:      kept (delete with sudo or rerun with --purge) ({})",
-            config_path.display()
-        );
-    }
-    Ok(())
+pub(crate) fn uninstall_service(service: &InstalledService) -> Result<()> {
+    let unit = unit_name(service.role, &service.name);
+    // Best-effort: a failed/inactive unit must not block removal.
+    let _ = try_systemctl(&["disable", "--now", unit.as_str()]);
+    let upath = unit_path(&unit);
+    std::fs::remove_file(&upath)
+        .with_context(|| format!("failed to remove unit file {}", upath.display()))?;
+    run_systemctl(&["daemon-reload"])
 }
 
-/// Drive one service's systemd state. Resolves the unit with a both-roles
-/// fallback (the config's role may be stale) and returns its name for the
-/// caller's per-service output.
-pub(crate) fn control_one(action: &str, name: &str, role: ServiceRole) -> Result<String> {
-    let unit = existing_unit(name).unwrap_or_else(|| unit_name(role, name));
+pub(crate) fn control_one(action: &str, service: &InstalledService) -> Result<()> {
+    let unit = unit_name(service.role, &service.name);
     run_systemctl(&[action, unit.as_str()])
-        .with_context(|| format!("failed to {} service '{}'", action, unit))?;
-    Ok(unit)
+        .with_context(|| format!("failed to {action} service '{unit}'"))
 }
 
 /// `rathole-x upgrade`: stop every unit, replace the protected deployed
@@ -241,48 +164,52 @@ pub(crate) fn control_one(action: &str, name: &str, role: ServiceRole) -> Result
 pub(crate) fn upgrade_binary() -> Result<()> {
     let services = crate::config_edit::list_installed_services()?;
     if services.is_empty() {
-        println!("No installed services; nothing to upgrade.");
+        if !crate::is_json_mode() {
+            ui_println!(Warning, "No installed services; nothing to upgrade.");
+        }
         return Ok(());
     }
     super::ensure_root()?;
 
-    for (name, role) in &services {
-        let unit = existing_unit(name).unwrap_or_else(|| unit_name(*role, name));
+    for service in &services {
+        let unit = unit_name(service.role, &service.name);
         if !try_systemctl(&["stop", unit.as_str()]) {
             warn!("failed to stop '{}'", unit);
         }
     }
 
     let installed = super::deploy_binary()?;
-    for (name, role) in &services {
-        let unit = existing_unit(name).unwrap_or_else(|| unit_name(*role, name));
+    for service in &services {
+        let unit = unit_name(service.role, &service.name);
         let upath = unit_path(&unit);
         if !upath.exists() {
             warn!("skipping missing unit '{}'", upath.display());
             continue;
         }
-        let config = crate::config_edit::config_dir().join(format!("{}.toml", name));
-        let content = render_unit(&installed, &config)?;
+        let content = render_unit(&installed, &service.config)?;
         std::fs::write(&upath, content)
             .with_context(|| format!("failed to rewrite unit file {}", upath.display()))?;
     }
     run_systemctl(&["daemon-reload"])?;
 
     let started = start_units_best_effort(&services);
-    println!(
-        "Updated {} and restarted {} service(s).",
-        installed.display(),
-        started
-    );
+    if !crate::is_json_mode() {
+        ui_println!(
+            Success,
+            "Updated {} and restarted {} service(s).",
+            installed.display(),
+            started
+        );
+    }
     Ok(())
 }
 
 /// Start every listed unit, logging failures without stopping. Returns the
 /// number of units successfully started.
-fn start_units_best_effort(services: &[(String, ServiceRole)]) -> usize {
+fn start_units_best_effort(services: &[InstalledService]) -> usize {
     let mut started = 0usize;
-    for (name, role) in services {
-        let unit = existing_unit(name).unwrap_or_else(|| unit_name(*role, name));
+    for service in services {
+        let unit = unit_name(service.role, &service.name);
         if try_systemctl(&["start", unit.as_str()]) {
             started += 1;
         } else {
@@ -380,6 +307,23 @@ mod tests {
         assert!(content.contains("After=network-online.target\n"));
         assert!(content.contains("Wants=network-online.target\n"));
         assert!(content.contains("WantedBy=multi-user.target\n"));
+    }
+
+    #[test]
+    fn reads_only_the_absolute_config_in_the_generated_exec_start() {
+        let exe = super::super::installed_binary_path();
+        for path in [
+            "/etc/rathole-x/srv.toml",
+            "/opt/custom dir/legacy config.toml",
+        ] {
+            let config = Path::new(path);
+            let unit = render_unit(&exe, config).unwrap();
+            assert_eq!(registered_config(&unit), Some(config));
+        }
+        let relative = render_unit(&exe, Path::new("local.toml")).unwrap();
+        assert_eq!(registered_config(&relative), None);
+        let unrelated = render_unit(Path::new("/bin/other"), Path::new("/tmp/a.toml")).unwrap();
+        assert_eq!(registered_config(&unrelated), None);
     }
 
     #[test]

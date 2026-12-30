@@ -1,7 +1,15 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{AppSettings, ArgEnum, Args, Parser, Subcommand};
+use clap::{
+    error::ErrorKind, AppSettings, ArgEnum, Args, CommandFactory, FromArgMatches, Parser,
+    Subcommand,
+};
 use lazy_static::lazy_static;
+
+use crate::output::Color;
+
+mod help;
 
 #[derive(ArgEnum, Clone, Debug, Copy)]
 pub enum KeypairType {
@@ -40,17 +48,32 @@ pub fn major_version() -> u32 {
 #[derive(Parser, Debug, Default, Clone)]
 #[clap(
     name = "rathole-x",
-    about,
+    about = "Forward private TCP / UDP services through a public host",
     version(*VERSION),
-
     long_version(LONG_VERSION.as_str()),
-    after_help = "GitHub: https://github.com/rede97/rathole-x",
+    arg_required_else_help = true,
+    subcommand_required = true,
+    help_template = help::ROOT,
+    before_help = help::START,
+    after_help = help::SHORT,
+    after_long_help = help::GUIDE,
+    subcommand_help_heading = "COMMANDS",
+    mut_arg("help", |a| a.help("Show help and examples").display_order(990)),
+    mut_arg("version", |a| a.global(false).help("Show version and build information").display_order(991)),
     global_setting(AppSettings::DeriveDisplayOrder),
 )]
 pub struct Cli {
     #[clap(subcommand)]
     pub command: Option<Commands>,
 
+    #[clap(
+        long,
+        global = true,
+        arg_enum,
+        value_name = "WHEN",
+        help = "Color terminal output (default: auto; JSON is always plain)"
+    )]
+    pub color: Option<Color>,
 
     /// Redirect all output to this file (used by the UAC elevation relay)
     #[clap(long, hide = true, global = true)]
@@ -63,7 +86,67 @@ pub struct Cli {
     pub confirmed: bool,
 }
 
+/// Move --color before `help`, which treats every following argument as a
+/// subcommand. Validate it now: Clap short-circuits validation on -h.
+fn color_args(
+    argv: &mut [OsString],
+    cmd: &mut clap::Command,
+) -> Result<(Color, usize), clap::Error> {
+    let mut mode = None;
+    let mut first = 1;
+    let mut index = first;
+    while index < argv.len() && argv[index] != "--" {
+        let (value, width) = if argv[index] == "--color" {
+            (argv.get(index + 1).and_then(|v| v.to_str()), 2)
+        } else if let Some(value) = argv[index]
+            .to_str()
+            .and_then(|s| s.strip_prefix("--color="))
+        {
+            (Some(value), 1)
+        } else {
+            index += 1;
+            continue;
+        };
+        if mode.is_some() {
+            return Err(cmd.error(
+                ErrorKind::UnexpectedMultipleUsage,
+                "specify --color only once",
+            ));
+        }
+        mode = Some(
+            Color::from_str(value.unwrap_or_default(), false).map_err(|_| {
+                cmd.error(
+                    ErrorKind::InvalidValue,
+                    "--color requires auto, always or never",
+                )
+            })?,
+        );
+        argv[1..index + width].rotate_right(width);
+        first += width;
+        index += width;
+    }
+    Ok((mode.unwrap_or_default(), first))
+}
+
 impl Cli {
+    pub fn parse_argv(mut argv: Vec<OsString>) -> Result<Self, clap::Error> {
+        let mut cmd = Self::command();
+        let (mode, first) = color_args(&mut argv, &mut cmd)?;
+        let json = crate::output::requests_json(argv.get(1..).unwrap_or_default());
+        cmd = cmd.color(crate::output::configure(mode, json));
+
+        // A bare command group is a request for short help on stdout, not a
+        // missing-argument error on stderr. Keep `guide` itself interactive.
+        let group = argv.iter().skip(first).try_fold(&cmd, |parent, name| {
+            parent.find_subcommand(name.as_os_str())
+        });
+        if group.is_some_and(|group| group.is_arg_required_else_help_set()) {
+            argv.push("-h".into());
+        }
+        let mut matches = cmd.try_get_matches_from_mut(argv)?;
+        Self::from_arg_matches_mut(&mut matches).map_err(|err| err.format(&mut cmd))
+    }
+
     /// Whether this invocation is the hidden SCM service entry point
     /// (`service run`). That path installs its own file subscriber in
     /// `service_main_inner`, so main must not pre-install the stdout
@@ -81,84 +164,149 @@ impl Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
-    /// Run with a configuration file
-    ///
-    /// When `--config` is omitted, the OS default path is used
-    /// (%ProgramData%\rathole-x\rathole-x.toml on Windows,
-    /// /etc/rathole-x.toml on Linux)
-    Run(RunArgs),
-
-    /// Generate a keypair for the use of the noise protocol
-    Genkey {
-        /// The DH function to use
-        #[clap(long, arg_enum, value_name = "CURVE")]
-        curve: Option<KeypairType>,
-    },
-
-    /// Manage the service configuration (services and global fields)
-    Config {
+    #[clap(about = "Interactive setup, add or remove forwards, inspect or uninstall",
+        help_template = help::PAGE, after_help = help::INTERACTIVE)]
+    Guide {
         #[clap(subcommand)]
-        cmd: ConfigCmd,
+        action: Option<GuideCmd>,
     },
 
-    /// Show the service state and the configuration as a tree
+    #[clap(about = "List local services or inspect one service and its connections",
+        help_template = help::PAGE, after_help = help::STATUS)]
     Status(StatusArgs),
 
-    /// Install, uninstall, start, stop or restart an installed service
+    #[clap(
+        about = "Install, control or remove system services. Inspect with status",
+        arg_required_else_help = true,
+        help_template = help::PAGE, subcommand_help_heading = "SERVICE ACTIONS",
+        before_help = help::SERVICE, after_help = help::MANAGE
+    )]
     Service {
         #[clap(subcommand)]
         cmd: ServiceCmd,
     },
 
-    /// Update the installed binary in place (stop, replace, start)
+    #[clap(
+        about = "Set up a control connection and manage individual forwards",
+        arg_required_else_help = true,
+        help_template = help::PAGE, subcommand_help_heading = "CONFIG ACTIONS",
+        before_help = help::CONFIG, after_help = help::FILES
+    )]
+    Config {
+        #[clap(subcommand)]
+        cmd: ConfigCmd,
+    },
+
+    #[clap(about = "Run an existing config in the foreground without installing a service",
+        help_template = help::PAGE, after_help = help::RUN)]
+    Run(RunArgs),
+
+    #[clap(about = "Generate a Noise keypair",
+        help_template = help::PAGE, after_help = help::GENKEY)]
+    Genkey {
+        #[clap(help = "Key exchange curve (default: x25519)")]
+        #[clap(long, arg_enum, value_name = "CURVE")]
+        curve: Option<KeypairType>,
+    },
+
+    #[clap(about = "Replace the installed binary with this one and restart all services",
+        help_template = help::PAGE, after_help = help::UPGRADE)]
     Upgrade(UpgradeArgs),
 }
 
 /// Subcommands of `rathole-x config`: service and global field management.
 #[derive(Subcommand, Debug, Clone)]
 pub enum ConfigCmd {
-    /// Add a service to the configuration file
-    Add(Box<AddArgs>),
-
-    /// Remove a service from the configuration file
-    Remove(RemoveArgs),
-
-    /// List the services in the configuration file
+    #[clap(about = "List configured forwards without querying runtime state",
+        help_template = help::PAGE, after_help = help::LIST)]
     List(ListArgs),
 
-    /// Update global fields of the [client] or [server] section
+    #[clap(about = "Add forwards with flags or batch specs. For prompts use guide add",
+        help_template = help::PAGE, before_help = help::ADD, after_help = help::BATCH)]
+    Add(Box<AddArgs>),
+
+    #[clap(about = "Set the control address, heartbeats and transport for a config",
+        help_template = help::PAGE, before_help = help::SET, after_help = help::TRANSPORT)]
     Set(Box<SetArgs>),
 
-    /// Import supported fields and services from an old config file
+    #[clap(about = "Remove one forward. To pick it from a list use guide remove",
+        help_template = help::PAGE, after_help = help::REMOVE)]
+    Remove(RemoveArgs),
+
+    #[clap(about = "Import supported settings and forwards from an older config",
+        help_template = help::PAGE, after_help = help::IMPORT)]
     Import(ImportArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum GuideCmd {
+    /// Set up one new system service with its first forward
+    Install,
+    /// Add forwards to a service or a standalone config
+    Add(GuideAddArgs),
+    /// Choose one forward to remove; keep the service and config file
+    #[clap(help_template = help::PAGE, after_help = help::GUIDE_REMOVE)]
+    Remove(GuideForwardArgs),
+    /// Pick a service and inspect its connections (read-only)
+    Status,
+    /// Choose one service, review the backup and deletion, then confirm
+    Uninstall,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct GuideForwardArgs {
+    /// Forward name, e.g. ssh; omit to choose interactively
+    pub entry: Option<String>,
+    /// Target system service, not the forward name
+    #[clap(long, value_name = "SERVICE")]
+    pub name: Option<String>,
+    /// Use a standalone config file instead of a system service
+    #[clap(
+        short,
+        long,
+        parse(from_os_str),
+        value_name = "FILE",
+        conflicts_with = "name"
+    )]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct GuideAddArgs {
+    #[clap(flatten)]
+    pub forward: GuideForwardArgs,
+
+    /// Enable Noise for the entire config; prompts for a server key on clients
+    #[clap(long)]
+    pub noise: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ListArgs {
-    /// The path to the configuration file
-    #[clap(parse(from_os_str), short, long)]
+    #[clap(help = "Inspect a file (takes precedence over --name)")]
+    #[clap(parse(from_os_str), short, long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Short name of the installed service the operation targets. When
-    /// omitted and exactly one service is installed, that one is used.
-    #[clap(long)]
+    #[clap(help = "Service name; optional with one installed service")]
+    #[clap(long, value_name = "SERVICE")]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Output JSON; may include unmasked tokens")]
     #[clap(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    #[clap(parse(from_os_str), short, long)]
+    #[clap(help = "Config file; the role is inferred for single-role configs")]
+    #[clap(parse(from_os_str), short, long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Run as a server
+    #[clap(help = "Run [server] and listen for control connections")]
     #[clap(long, short, group = "mode")]
     pub server: bool,
 
-    /// Run as a client
+    #[clap(help = "Run [client] and connect to the public host")]
     #[clap(long, group = "mode")]
     pub client: bool,
 }
@@ -188,216 +336,244 @@ impl RoleArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct AddArgs {
-    /// Name of the service entry to add (optional: interactive or
-    /// --client/--server spec mode adds one or more entries without it)
+    #[clap(help = "Forward name shared by both hosts; omit only for batch specs")]
     #[clap(conflicts_with_all = &["client-specs", "server-specs"])]
     pub entry: Option<String>,
 
-    /// Client service entries in compact form, repeatable.
-    ///
-    /// SPEC = "key:value;key:value;..." with keys:
-    ///   name (required), local (local forward target, required),
-    ///   token (auto-generated when omitted), type (tcp|udp, default tcp).
-    /// The control channel server is NOT part of a SPEC: one client config
-    /// connects to exactly one server, set once per config with
-    /// `config set --client --remote-addr <host:port>`.
-    #[clap(long = "client", value_name = "SPEC", multiple_occurrences(true))]
-    pub client_specs: Vec<String>,
-
-    /// Server service entries in compact form, repeatable.
-    ///
-    /// SPEC keys: name (required), bind (published address, required),
-    /// token (auto-generated when omitted), type (tcp|udp, default tcp).
-    #[clap(long = "server", value_name = "SPEC", multiple_occurrences(true))]
-    pub server_specs: Vec<String>,
-
-    /// Server-side service bind address (host:port)
-    ///
-    /// Mutually exclusive with --local-addr: the two select opposite sides
-    #[clap(long, conflicts_with = "local-addr")]
-    pub bind_addr: Option<String>,
-
-    /// Client-side local forward target (host:port)
-    #[clap(long)]
-    pub local_addr: Option<String>,
-
-    /// Auth token for the service (default: auto-generated)
-    #[clap(long)]
-    pub token: Option<String>,
-
-    /// Use the noise transport for the control channel
-    ///
-    /// Server side: generates an X25519 keypair and stores the private key.
-    /// Client side: requires --noise-key with the server public key
-    #[clap(long)]
-    pub noise: bool,
-
-    /// Server public key for the noise transport (client side only)
-    ///
-    /// Requires --noise
-    #[clap(long, requires = "noise")]
-    pub noise_key: Option<String>,
-
-    /// The transport type of the service
-    #[clap(long = "type", arg_enum, default_value = "tcp")]
-    pub service_type: ServiceTypeArg,
-
-    /// The path to the configuration file
-    #[clap(parse(from_os_str), short, long, conflicts_with = "name")]
-    pub config: Option<PathBuf>,
-
-    /// Short name of the installed service the operation targets. When
-    /// omitted and exactly one service is installed, that one is used.
-    #[clap(long)]
+    #[clap(help = "Local system service, e.g. relay or home, not a forward name")]
+    #[clap(long, value_name = "SERVICE")]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Select a file instead of --name")]
+    #[clap(
+        parse(from_os_str),
+        short,
+        long,
+        value_name = "FILE",
+        conflicts_with = "name"
+    )]
+    pub config: Option<PathBuf>,
+
+    #[clap(help = "Generate a token if omitted in a single forward")]
+    #[clap(long)]
+    pub yes: bool,
+
+    #[clap(help = "Output JSON, which may include secrets")]
     #[clap(long)]
     pub json: bool,
 
-    /// Never prompt; fail when required parameters are missing
-    #[clap(long)]
-    pub yes: bool,
+    #[clap(help = "Required on server: public listening address")]
+    #[clap(
+        long,
+        value_name = "HOST:PORT",
+        conflicts_with = "local-addr",
+        help_heading = "Single forward"
+    )]
+    pub bind_addr: Option<String>,
+
+    #[clap(help = "Required on client: local application address")]
+    #[clap(long, value_name = "HOST:PORT", help_heading = "Single forward")]
+    pub local_addr: Option<String>,
+
+    #[clap(help = "Forward protocol (default: tcp)")]
+    #[clap(
+        long = "type",
+        arg_enum,
+        value_name = "PROTO",
+        help_heading = "Single forward"
+    )]
+    pub service_type: Option<ServiceTypeArg>,
+
+    #[clap(help = "Shared token; use guide add for a hidden prompt or --yes to generate")]
+    #[clap(long, help_heading = "Single forward")]
+    pub token: Option<String>,
+
+    #[clap(help = "Client: name:NAME;local:HOST:PORT[;token:VALUE;type:udp]")]
+    #[clap(
+        long = "client",
+        value_name = "SPEC",
+        multiple_occurrences(true),
+        help_heading = "Batch forwards (repeat one side)"
+    )]
+    pub client_specs: Vec<String>,
+
+    #[clap(help = "Server: name:NAME;bind:HOST:PORT[;token:VALUE;type:udp]")]
+    #[clap(
+        long = "server",
+        value_name = "SPEC",
+        multiple_occurrences(true),
+        help_heading = "Batch forwards (repeat one side)"
+    )]
+    pub server_specs: Vec<String>,
+
+    #[clap(help = "Enable Noise; server generates keys, client needs a public key")]
+    #[clap(long, help_heading = "Encryption (entire config)")]
+    pub noise: bool,
+
+    #[clap(help = "Server public key for clients; requires --noise")]
+    #[clap(
+        long,
+        requires = "noise",
+        value_name = "PUBLIC_KEY",
+        help_heading = "Encryption (entire config)"
+    )]
+    pub noise_key: Option<String>,
+
+    /// One-shot Windows relay for a confirmed interactive add, never a token.
+    #[clap(long, hide = true, requires_all = &["config", "yes"], conflicts_with = "json")]
+    pub add_pipe: Option<u128>,
 }
+
 #[derive(Args, Debug, Clone, Default)]
 pub struct ImportArgs {
-    /// Path of the old configuration file to import supported fields and
-    /// services from (upstream rathole or an older rathole-x config).
-    /// Unknown keys are skipped and reported; existing service entries are
-    /// never overwritten; the target config's role must match.
+    #[clap(help = "Source file containing either [server] or [client]")]
     #[clap(value_name = "OLD_CONFIG", parse(from_os_str))]
     pub source: PathBuf,
 
-    /// The path to the configuration file (import target)
-    #[clap(parse(from_os_str), short, long, conflicts_with = "name")]
+    #[clap(help = "Destination file instead of --name")]
+    #[clap(
+        parse(from_os_str),
+        short,
+        long,
+        value_name = "FILE",
+        conflicts_with = "name"
+    )]
     pub config: Option<PathBuf>,
 
-    /// Short name of the installed service the operation targets. When
-    /// omitted and exactly one service is installed, that one is used
-    #[clap(long)]
+    #[clap(help = "Target service; optional with one installed service")]
+    #[clap(long, value_name = "SERVICE")]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Output the import report as JSON")]
     #[clap(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RemoveArgs {
-    /// Name of the service entry to remove
+    #[clap(help = "Forward to remove, e.g. ssh; find names with config list")]
     pub entry: String,
 
-    /// The path to the configuration file
-    #[clap(parse(from_os_str), short, long, conflicts_with = "name")]
+    #[clap(help = "Select a file instead of --name")]
+    #[clap(
+        parse(from_os_str),
+        short,
+        long,
+        value_name = "FILE",
+        conflicts_with = "name"
+    )]
     pub config: Option<PathBuf>,
 
-    /// Short name of the installed service the operation targets. When
-    /// omitted and exactly one service is installed, that one is used.
-    #[clap(long)]
+    #[clap(help = "Service name; optional with one installed service")]
+    #[clap(long, value_name = "SERVICE")]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Output JSON; requires --yes")]
     #[clap(long)]
     pub json: bool,
 
-    /// Skip the confirmation prompt before removing the service
+    #[clap(help = "Confirm removal; required for unattended use")]
     #[clap(long)]
     pub yes: bool,
+
+    /// Reviewed role, protocol and endpoint for a guided removal across UAC.
+    #[clap(long, hide = true, requires_all = &["config", "yes"], conflicts_with = "json")]
+    pub expect_forward: Option<String>,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct InstallArgs {
-    /// The role of the service: server or client (exactly one)
-    #[clap(arg_enum, value_name = "ROLE", required = true)]
+    #[clap(help = "Public host: server; private host: client")]
+    #[clap(
+        arg_enum,
+        value_name = "server|client",
+        hide_possible_values = true,
+        required = true
+    )]
     pub role: Option<RoleArg>,
-    /// The path to the configuration file the service runs with
-    ///
-    /// Defaults to the OS default directory
-    /// (%ProgramData%\rathole-x\<name>.toml on Windows,
-    /// /etc/rathole-x/<name>.toml on Linux)
-    #[clap(parse(from_os_str), short, long)]
-    pub config: Option<PathBuf>,
 
-    /// Short name of the service (SCM name: rathole-x-<role>-<name>).
-    /// Defaults to "default".
-    #[clap(long)]
+    #[clap(help = "Service name (letters, digits, - or _); required unless -c supplies the name")]
+    #[clap(long, value_name = "SERVICE", required_unless_present = "config")]
     pub name: Option<String>,
 
-    /// Allow non-admin users to modify the service configuration
-    ///
-    /// Grants modify rights on the config so the CLI can update it without
-    /// elevation (the service hot-reloads the change). Without this flag the
-    /// config stays admin-only and the CLI elevates (UAC) before writing.
-    /// No policy file is stored: the CLI probes the actual file permissions.
+    #[clap(help = "Use SERVICE.toml; the filename supplies --name when omitted")]
+    #[clap(parse(from_os_str), short, long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    #[clap(help = "Windows only: allow non-admin users to edit the config")]
     #[clap(long)]
     pub allow_user_config: bool,
 
-    /// Print the result as a single JSON object
+    /// One-shot setup sources, never a token in argv. Neither accepts an arbitrary file.
+    #[clap(long, hide = true, requires_all = &["json", "yes", "name"],
+        conflicts_with_all = &["config", "allow-user-config", "setup-pipe"])]
+    pub setup_stdin: bool,
+
+    #[clap(long, hide = true, requires_all = &["yes", "name"],
+        conflicts_with_all = &["config", "allow-user-config", "json"])]
+    pub setup_pipe: Option<u128>,
+
+    #[clap(help = "Output JSON; requires --yes")]
     #[clap(long)]
     pub json: bool,
 
-    /// Skip the confirmation prompt
-    ///
-    /// Without --yes an interactive terminal shows the install plan and asks
-    /// for confirmation; an unattended invocation fails with an actionable error.
+    #[clap(help = "Confirm installation; required unattended, does not bypass OS permissions")]
     #[clap(long)]
     pub yes: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct StatusArgs {
-    /// The path to the configuration file
-    ///
-    /// Defaults to the OS default path
-    /// (%ProgramData%\rathole-x\rathole-x.toml on Windows,
-    /// /etc/rathole-x.toml on Linux)
-    #[clap(parse(from_os_str), short, long)]
-    pub config: Option<PathBuf>,
+    #[clap(
+        value_name = "SERVICE",
+        conflicts_with = "name",
+        help = "Local service name, e.g. relay; omit the target to list all services"
+    )]
+    pub service: Option<String>,
 
-    /// Short name of the service to inspect. When omitted, every installed
-    /// service is listed.
-    #[clap(long)]
+    #[clap(
+        long,
+        value_name = "SERVICE",
+        help = "Alternative to the positional service name; use only one"
+    )]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Inspect a specific file, with or without a service name")]
+    #[clap(parse(from_os_str), short, long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    #[clap(help = "Output one JSON object with result or error.message")]
     #[clap(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct UninstallArgs {
-    /// Short name of the service to remove. When omitted and exactly one
-    /// service is installed, that one is used.
-    #[clap(long, conflicts_with = "all")]
+    #[clap(help = "Service to uninstall; optional with one installed service")]
+    #[clap(long, value_name = "SERVICE", conflicts_with = "all")]
     pub name: Option<String>,
 
-    /// The path to the configuration file the service runs with
-    ///
-    /// Used for cleanup: version.toml is removed when the last service goes,
-    /// the config file only with --purge.
-    #[clap(parse(from_os_str), short, long, conflicts_with = "all")]
+    #[clap(help = "Locate the service by config path for cleanup")]
+    #[clap(
+        parse(from_os_str),
+        short,
+        long,
+        value_name = "FILE",
+        conflicts_with = "all"
+    )]
     pub config: Option<PathBuf>,
 
-    /// Also delete the configuration file
-    ///
-    /// With --all this makes the full removal explicit: every service and
-    /// every config. Without --all/--purge the network config is kept;
-    /// version.toml is removed with the last service either way.
-    #[clap(long)]
-    pub purge: bool,
-
-    /// Remove EVERY installed service; with --purge also remove their configs
+    #[clap(
+        help = "Back up all registered configs, then uninstall services and remove the shared binary"
+    )]
     #[clap(long, conflicts_with_all = &["name", "config"])]
     pub all: bool,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Output JSON; requires --yes")]
     #[clap(long)]
     pub json: bool,
 
-    /// Skip the confirmation prompt
-    ///
-    /// Without --yes an interactive terminal shows the removal plan and asks
-    /// for confirmation; an unattended invocation fails with an actionable error.
+    #[clap(help = "Confirm uninstall and original config deletion; never skips backup")]
     #[clap(long)]
     pub yes: bool,
 }
@@ -423,125 +599,161 @@ impl TransportTypeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct SetArgs {
-    /// Update the [client] section (optional when the config already
-    /// declares exactly one role — the side is then inferred)
-    #[clap(long, group = "side")]
-    pub client: bool,
-
-    /// Update the [server] section (optional when the config already
-    /// declares exactly one role — the side is then inferred)
-    #[clap(long, group = "side")]
-    pub server: bool,
-
-    /// [client] remote_addr: the server control channel address (host:port)
-    #[clap(long)]
-    pub remote_addr: Option<String>,
-
-    /// [server] bind_addr: the control channel bind address (host:port)
-    #[clap(long)]
-    pub bind_addr: Option<String>,
-
-    /// default_token applied to services without their own token
-    #[clap(long)]
-    pub default_token: Option<String>,
-
-    /// [client] prefer IPv6 when resolving remote_addr
-    ///
-    /// Accepts an optional value: `--prefer-ipv6` means `--prefer-ipv6 true`
-    #[clap(long, min_values(0), max_values(1), default_missing_value("true"))]
-    pub prefer_ipv6: Option<bool>,
-
-    /// [client] control channel heartbeat timeout in seconds
-    #[clap(long)]
-    pub heartbeat_timeout: Option<u64>,
-
-    /// [client] seconds between control channel reconnection attempts
-    #[clap(long)]
-    pub retry_interval: Option<u64>,
-
-    /// [server] seconds between control channel heartbeats
-    #[clap(long)]
-    pub heartbeat_interval: Option<u64>,
-
-    /// Control channel transport type
-    #[clap(long, arg_enum)]
-    pub transport: Option<TransportTypeArg>,
-
-    /// [transport.noise] generate a fresh server noise keypair (server only)
-    #[clap(long)]
-    pub noise: bool,
-
-    /// [transport.noise] the server's noise public key (client only)
-    #[clap(long)]
-    pub noise_key: Option<String>,
-
-    /// [transport.tls] trusted_root certificate path (client only)
-    #[clap(long)]
-    pub trusted_root: Option<String>,
-
-    /// [transport.tls] hostname expected in the server certificate (client only)
-    #[clap(long)]
-    pub hostname: Option<String>,
-
-    /// [transport.tls] pkcs12 identity bundle path (server only)
-    #[clap(long)]
-    pub pkcs12: Option<String>,
-
-    /// [transport.tls] pkcs12 password (server only)
-    #[clap(long)]
-    pub pkcs12_password: Option<String>,
-
-    /// [transport.websocket] use TLS inside the websocket tunnel
-    ///
-    /// Accepts an optional value: `--ws-tls` means `--ws-tls true`
-    #[clap(long, min_values(0), max_values(1), default_missing_value("true"))]
-    pub ws_tls: Option<bool>,
-
-    /// [transport.tcp] enable TCP_NODELAY
-    ///
-    /// Accepts an optional value: `--nodelay` means `--nodelay true`
-    #[clap(long, min_values(0), max_values(1), default_missing_value("true"))]
-    pub nodelay: Option<bool>,
-
-    /// [transport.tcp] keepalive seconds
-    #[clap(long)]
-    pub keepalive_secs: Option<u64>,
-
-    /// [transport.tcp] keepalive interval
-    #[clap(long)]
-    pub keepalive_interval: Option<u64>,
-
-    /// [transport.tcp] HTTP proxy URL for the control channel
-    #[clap(long)]
-    pub proxy: Option<String>,
-
-    /// The path to the configuration file
-    #[clap(parse(from_os_str), short, long, conflicts_with = "name")]
-    pub config: Option<PathBuf>,
-
-    /// Short name of the installed service the operation targets. When
-    /// omitted and exactly one service is installed, that one is used.
-    #[clap(long)]
+    #[clap(help = "Target service; optional with one installed service")]
+    #[clap(long, value_name = "SERVICE")]
     pub name: Option<String>,
 
-    /// Print the result as a single JSON object
+    #[clap(help = "Select a file instead of --name")]
+    #[clap(
+        parse(from_os_str),
+        short,
+        long,
+        value_name = "FILE",
+        conflicts_with = "name"
+    )]
+    pub config: Option<PathBuf>,
+
+    #[clap(help = "Default token for forwards without their own")]
+    #[clap(long, value_name = "TOKEN")]
+    pub default_token: Option<String>,
+
+    #[clap(help = "Output JSON; may include tokens and private keys")]
     #[clap(long)]
     pub json: bool,
+
+    #[clap(help = "Create or update [client]")]
+    #[clap(long, group = "side", help_heading = "Private host (client)")]
+    pub client: bool,
+
+    #[clap(help = "Public control address; one server per config")]
+    #[clap(long, value_name = "HOST:PORT", help_heading = "Private host (client)")]
+    pub remote_addr: Option<String>,
+
+    #[clap(help = "Prefer IPv6 for DNS resolution; bare flag means true")]
+    #[clap(
+        long,
+        min_values(0),
+        max_values(1),
+        default_missing_value("true"),
+        value_name = "BOOL",
+        help_heading = "Private host (client)"
+    )]
+    pub prefer_ipv6: Option<bool>,
+
+    #[clap(help = "Heartbeat timeout in seconds")]
+    #[clap(long, value_name = "SEC", help_heading = "Private host (client)")]
+    pub heartbeat_timeout: Option<u64>,
+
+    #[clap(help = "Reconnect interval in seconds; must be positive")]
+    #[clap(long, value_name = "SEC", help_heading = "Private host (client)")]
+    pub retry_interval: Option<u64>,
+
+    #[clap(help = "Create or update [server]")]
+    #[clap(long, group = "side", help_heading = "Public host (server)")]
+    pub server: bool,
+
+    #[clap(help = "Control listener, not the published forward")]
+    #[clap(long, value_name = "HOST:PORT", help_heading = "Public host (server)")]
+    pub bind_addr: Option<String>,
+
+    #[clap(help = "Seconds between heartbeats")]
+    #[clap(long, value_name = "SEC", help_heading = "Public host (server)")]
+    pub heartbeat_interval: Option<u64>,
+
+    #[clap(help = "Match both peers")]
+    #[clap(
+        long,
+        arg_enum,
+        value_name = "MODE",
+        help_heading = "Transport and encryption"
+    )]
+    pub transport: Option<TransportTypeArg>,
+
+    #[clap(help = "Server: generate new Noise keys and print the public key")]
+    #[clap(long, help_heading = "Transport and encryption")]
+    pub noise: bool,
+
+    #[clap(help = "Client: use the server's Noise public key")]
+    #[clap(
+        long,
+        value_name = "PUBLIC_KEY",
+        help_heading = "Transport and encryption"
+    )]
+    pub noise_key: Option<String>,
+
+    #[clap(help = "Client: trusted TLS root certificate")]
+    #[clap(long, value_name = "FILE", help_heading = "Transport and encryption")]
+    pub trusted_root: Option<String>,
+
+    #[clap(help = "Client: hostname in the server certificate")]
+    #[clap(long, value_name = "HOST", help_heading = "Transport and encryption")]
+    pub hostname: Option<String>,
+
+    #[clap(help = "Server: TLS identity bundle (PKCS#12)")]
+    #[clap(long, value_name = "FILE", help_heading = "Transport and encryption")]
+    pub pkcs12: Option<String>,
+
+    #[clap(help = "Server: password for the PKCS#12 file")]
+    #[clap(
+        long,
+        value_name = "PASSWORD",
+        help_heading = "Transport and encryption"
+    )]
+    pub pkcs12_password: Option<String>,
+
+    #[clap(help = "Use TLS for WebSocket; bare flag means true")]
+    #[clap(
+        long,
+        min_values(0),
+        max_values(1),
+        default_missing_value("true"),
+        value_name = "BOOL",
+        help_heading = "Transport and encryption"
+    )]
+    pub ws_tls: Option<bool>,
+
+    #[clap(help = "Enable TCP_NODELAY; bare flag means true")]
+    #[clap(
+        long,
+        min_values(0),
+        max_values(1),
+        default_missing_value("true"),
+        value_name = "BOOL",
+        help_heading = "TCP options"
+    )]
+    pub nodelay: Option<bool>,
+
+    #[clap(help = "Idle seconds before keepalive probes")]
+    #[clap(long, value_name = "SEC", help_heading = "TCP options")]
+    pub keepalive_secs: Option<u64>,
+
+    #[clap(help = "Seconds between keepalive probes")]
+    #[clap(long, value_name = "SEC", help_heading = "TCP options")]
+    pub keepalive_interval: Option<u64>,
+
+    #[clap(help = "Proxy URL for the control connection")]
+    #[clap(long, value_name = "URL", help_heading = "TCP options")]
+    pub proxy: Option<String>,
 }
 
 /// Actions of `rathole-x service`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum ServiceCmd {
-    /// Install a service (exactly one role: server or client)
+    #[clap(about = "Install and start a server or client system service",
+        help_template = help::PAGE, after_help = help::INSTALL)]
     Install(InstallArgs),
-    /// Uninstall a service (or every service with --all)
-    Uninstall(UninstallArgs),
-    /// Start an installed service
+    #[clap(about = "Start an installed service", help_template = help::PAGE,
+        after_help = "  rathole-x service start --name relay\n  rathole-x status relay")]
     Start(ServiceArgs),
-    /// Stop an installed service
+    #[clap(about = "Stop forwarding but keep the config", help_template = help::PAGE,
+        after_help = "  rathole-x service stop --name home\n  rathole-x status home")]
     Stop(ServiceArgs),
-    /// Restart an installed service (stop, then start)
+    #[clap(about = "Restart a service, briefly interrupting forwards", help_template = help::PAGE,
+        after_help = "  rathole-x service restart --name relay\n  rathole-x status relay")]
     Restart(ServiceArgs),
+    #[clap(about = "Back up the config to a temporary directory, uninstall and delete the original",
+        help_template = help::PAGE, after_help = help::UNINSTALL)]
+    Uninstall(UninstallArgs),
 
     /// Entry point used by the Windows service manager. Not for interactive use
     #[clap(hide = true)]
@@ -554,30 +766,25 @@ pub enum ServiceCmd {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ServiceArgs {
-    /// Short name of the service. When omitted and exactly one service is
-    /// installed, that one is used.
-    #[clap(long, conflicts_with = "all")]
+    #[clap(help = "Service name from rathole-x status")]
+    #[clap(long, value_name = "SERVICE", conflicts_with = "all")]
     pub name: Option<String>,
 
-    /// Apply to every installed service
+    #[clap(help = "Target all local services instead of --name")]
     #[clap(long, conflicts_with = "name")]
     pub all: bool,
 
-    /// Print the result as a single JSON object
-    #[clap(long)]
+    #[clap(long, help = "Output JSON")]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct UpgradeArgs {
-    /// Print the result as a single JSON object
+    #[clap(help = "Output JSON; requires --yes")]
     #[clap(long)]
     pub json: bool,
 
-    /// Skip the confirmation prompt
-    ///
-    /// Without --yes an interactive terminal asks for confirmation;
-    /// an unattended invocation fails with an actionable error.
+    #[clap(help = "Confirm the upgrade; required for unattended use")]
     #[clap(long)]
     pub yes: bool,
 }
@@ -607,7 +814,7 @@ mod tests {
             "add",
             "mysvc",
             "--client",
-            "name:a;server:127.0.0.1:2333;local:127.0.0.1:8080",
+            "name:a;local:127.0.0.1:8080",
         ])
         .is_err());
         assert!(parse(&[
@@ -626,7 +833,7 @@ mod tests {
             "config",
             "add",
             "--client",
-            "name:a;server:127.0.0.1:2333;local:127.0.0.1:8080",
+            "name:a;local:127.0.0.1:8080",
         ])
         .is_ok());
     }
@@ -733,6 +940,8 @@ mod tests {
             "service",
             "install",
             "server",
+            "--name",
+            "relay",
             "--yes",
             "--json"
         ])
@@ -742,7 +951,17 @@ mod tests {
     }
     #[test]
     fn service_target_conflicts_and_install_role_are_parse_errors() {
-        assert!(parse(&["rathole-x", "service", "install", "--yes"]).is_err());
+        assert!(parse(&["rathole-x", "service", "install", "--name", "home", "--yes"]).is_err());
+        assert!(parse(&["rathole-x", "service", "install", "client", "--yes"]).is_err());
+        assert!(parse(&[
+            "rathole-x",
+            "service",
+            "install",
+            "client",
+            "-c",
+            "home.toml"
+        ])
+        .is_ok());
         assert!(parse(&["rathole-x", "service", "start", "--all", "--name", "svc"]).is_err());
         assert!(parse(&[
             "rathole-x",
@@ -772,7 +991,8 @@ mod tests {
             "--purge",
             "--yes",
         ])
-        .is_ok());
+        .is_err());
+        assert!(parse(&["rathole-x", "service", "uninstall", "--all", "--yes"]).is_ok());
     }
 
     #[test]

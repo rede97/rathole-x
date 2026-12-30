@@ -5,16 +5,21 @@
 //! - the UAC elevation relay (`is_elevated`, `relaunch_elevated_wait`,
 //!   `redirect_stdio_to_file`),
 //! - SCM registration (`install`/`uninstall`) plus the CLI flow wrappers
-//!   (`install_service`/`uninstall_service`/`elevate_for_config_if_needed`),
+//!   (`install_service`/`prepare_uninstall`/`elevate_for_config_if_needed`),
 //! - the service entry point (`run_service`) dispatched via the hidden
 //!   `service run` subcommand when the Service Control Manager starts us.
 #![cfg(windows)]
 
-use crate::cli::{InstallArgs, UninstallArgs};
+mod inventory;
+pub(crate) use inventory::installed_services;
+
+use super::{same_path, InstalledService};
+use crate::cli::InstallArgs;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::RawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::OnceLock;
@@ -37,8 +42,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher, Error as ServiceError};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE,
+    CloseHandle, LocalFree, ERROR_CANCELLED, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE,
+    HANDLE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{
@@ -93,8 +98,7 @@ pub struct ServiceInstallOptions {
     /// Resolved absolute config path passed to `service run --config`.
     pub config_path: PathBuf,
     /// Allow non-admin users to modify the config (ACL) and have the CLI
-    /// write it without elevation. Stored in `version.toml` next to the config;
-    /// changing it requires reinstalling the service.
+    /// write it without elevation. Permissions live in the file's ACL.
     pub allow_user_config: bool,
 }
 
@@ -103,9 +107,28 @@ pub fn scm_name(role: crate::config_edit::ServiceRole, name: &str) -> String {
     format!("rathole-x-{}-{}", role.key(), name)
 }
 
-/// Path of the authorization policy file next to `config_path`.
-fn version_path(config_path: &Path) -> PathBuf {
-    config_path.with_file_name("version.toml")
+pub(crate) fn enable_console_colors(stdout: bool, stderr: bool) {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_PROCESSED_OUTPUT,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for (enabled, stream) in [(stdout, STD_OUTPUT_HANDLE), (stderr, STD_ERROR_HANDLE)] {
+        if !enabled {
+            continue;
+        }
+        // SAFETY: these are borrowed standard handles. GetConsoleMode fails
+        // for files and pipes, including an explicitly colored UAC relay.
+        unsafe {
+            let handle = GetStdHandle(stream);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(
+                    handle,
+                    mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                );
+            }
+        }
+    }
 }
 
 /// Returns `true` if the current process token is elevated (running as
@@ -181,20 +204,25 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// Remove any `--elevated-log <path>` pair and any `--confirmed` flag from
-/// `args` so a relay never forwards stale relay flags from the original argv
-/// before appending its own.
+/// The parent supplies fresh relay options and the resolved color policy.
 fn strip_relay_flags(args: &[OsString]) -> Vec<OsString> {
     let mut out = Vec::with_capacity(args.len());
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
-        if a.as_os_str() == OsStr::new("--elevated-log") {
+        if a == "--" {
+            out.push(a.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if a == "--elevated-log" || a == "--color" {
             // Drop the flag and its value.
             let _ = iter.next();
             continue;
         }
-        if a.as_os_str() == OsStr::new("--confirmed") {
-            // Boolean flag, no value to drop.
+        if a == "--confirmed"
+            || a.to_str()
+                .is_some_and(|s| s.starts_with("--color=") || s.starts_with("--elevated-log="))
+        {
             continue;
         }
         out.push(a.clone());
@@ -243,22 +271,32 @@ fn pick_elevated_log_path() -> Result<PathBuf> {
 /// separate console window. Returns the child's output on success; errors on
 /// a cancelled UAC prompt or a failing child.
 pub fn relaunch_elevated_wait(args: &[OsString]) -> Result<String> {
+    relaunch_elevated(args, None)
+}
+
+fn relaunch_elevated(
+    args: &[OsString],
+    started: Option<tokio::sync::oneshot::Sender<u32>>,
+) -> Result<String> {
     let exe = std::env::current_exe().context("failed to resolve current executable path")?;
 
     let log_path = pick_elevated_log_path()?;
 
-    let mut params: Vec<OsString> = strip_relay_flags(args);
-    params.push(OsString::from("--elevated-log"));
-    params.push(log_path.as_os_str().to_os_string());
-    // The parent already confirmed interactively; the hidden TTY-less child
-    // must not fall back to printing the usage (environment inheritance is
-    // not guaranteed across the UAC boundary).
-    params.push(OsString::from("--confirmed"));
-    let params = params
-        .iter()
-        .map(|a| quote_arg(&a.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(" ");
+    // The hidden writer has no terminal. Replay using the parent's choice.
+    let params = format!(
+        "--color={} --elevated-log {} --confirmed {}",
+        if crate::output::stdout_color() {
+            "always"
+        } else {
+            "never"
+        },
+        quote_arg(&log_path.to_string_lossy()),
+        strip_relay_flags(args)
+            .iter()
+            .map(|a| quote_arg(&a.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
 
     let verb_w = to_wide(OsStr::new("runas"));
     let exe_w = to_wide(exe.as_os_str());
@@ -279,9 +317,15 @@ pub fn relaunch_elevated_wait(args: &[OsString]) -> Result<String> {
     if ok == 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            return Err(anyhow!("UAC elevation cancelled by user"));
+            bail!("UAC elevation cancelled by user");
         }
         return Err(anyhow!("failed to relaunch elevated: {}", err));
+    }
+
+    if let Some(started) = started {
+        // SAFETY: SEE_MASK_NOCLOSEPROCESS keeps this handle alive until the wait below.
+        let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(info.hProcess) };
+        let _ = started.send(pid);
     }
 
     // SAFETY: `hProcess` is a valid process handle from ShellExecuteExW when
@@ -313,12 +357,10 @@ pub fn relaunch_elevated_wait(args: &[OsString]) -> Result<String> {
         code
     };
 
-    // The log mixes this process's UTF-8 output with anything older builds
-    // (or non-transcoded tools) wrote in the ANSI codepage; decode lossily
-    // rather than dropping the whole log.
-    let output = std::fs::read(&log_path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_else(|e| format!("<(elevation log {} unreadable: {})", log_path.display(), e));
+    // Native tools are decoded at the subprocess boundary. Never try to
+    // guess the encoding of an entire log containing multiple producers.
+    let output = std::fs::read_to_string(&log_path)
+        .with_context(|| format!("failed to read UTF-8 elevation log {}", log_path.display()))?;
     if exit_code != 0 {
         // Keep the log file for diagnosis: it holds everything the hidden
         // child printed before failing.
@@ -352,24 +394,16 @@ fn service_account_grant(service: &str, perm: &str) -> OsString {
     OsString::from(format!("NT SERVICE\\{}:{}", service, perm))
 }
 
-/// SCM names of every service that may execute the shared binary and read
-/// configs in the managed config directory: all installed services plus
-/// the one being installed (`extra`). Several services share one directory
-/// and one self-copied binary, so the lockdown must grant every service's
-/// SID — otherwise installing/upgrading one service would strip another's
-/// access.
-fn managed_service_names(extra: &str) -> Vec<String> {
-    let mut out: Vec<String> = crate::config_edit::list_installed_services()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, role)| scm_name(role, &name))
+/// Only registered neighbors share directory / binary permissions. The
+/// new SID is supplied after CreateService succeeds, never from a TOML.
+fn managed_service_names(services: &[InstalledService], dir: &Path, current: &str) -> Vec<String> {
+    let mut names: Vec<_> = services
+        .iter()
+        .filter(|s| s.config.parent().is_some_and(|p| same_path(p, dir)))
+        .map(|s| scm_name(s.role, &s.name))
         .collect();
-    if !out.iter().any(|s| s == extra) {
-        out.push(extra.to_owned());
-    }
-    out.sort();
-    out.dedup();
-    out
+    names.push(current.to_owned());
+    names
 }
 
 /// Build the icacls invocations that lock down the service config directory,
@@ -388,6 +422,7 @@ fn lockdown_icacls_args(
     config: &Path,
     logs: &Path,
     services: &[String],
+    owner: &str,
     allow_user_config: bool,
 ) -> Vec<Vec<OsString>> {
     let admins_full = OsString::from("*S-1-5-32-544:F");
@@ -420,20 +455,23 @@ fn lockdown_icacls_args(
         // themselves are owned (and thus writable) by their creator.
         dir_grants.push(&users_create);
     }
-    cmds.extend(path_lockdown_args(dir, &dir_grants));
+    cmds.extend(path_lockdown_args(dir, &dir_grants, "/grant"));
 
     cmds.extend(exe_lockdown_args(exe, services));
 
-    let mut config_grants: Vec<&OsStr> = vec![&admins_full, &system_read, &users_read];
-    let service_config_grants: Vec<OsString> = services
-        .iter()
-        .map(|s| service_account_grant(s, "(R)"))
-        .collect();
-    config_grants.extend(service_config_grants.iter().map(|g| g.as_os_str()));
-    if allow_user_config {
-        config_grants.push(&users_modify);
-    }
-    cmds.extend(path_lockdown_args(config, &config_grants));
+    // A config belongs to one service, not every SID sharing the executable.
+    let config_reader = service_account_grant(owner, "(R)");
+    let user_access = if allow_user_config {
+        &users_modify
+    } else {
+        &users_read
+    };
+    // Replace legacy Users modify grants when reinstalling the same service.
+    cmds.extend(path_lockdown_args(
+        config,
+        &[&admins_full, &system_read, user_access, &config_reader],
+        "/grant:r",
+    ));
 
     // The log directory is the only place the service writes: Modify for
     // each service SID, inheritable so rotated log files keep write access.
@@ -445,7 +483,7 @@ fn lockdown_icacls_args(
         .map(|s| service_account_grant(s, "(OI)(CI)M"))
         .collect();
     logs_grants.extend(service_logs_grants.iter().map(|g| g.as_os_str()));
-    cmds.extend(path_lockdown_args(logs, &logs_grants));
+    cmds.extend(path_lockdown_args(logs, &logs_grants, "/grant"));
 
     cmds
 }
@@ -463,7 +501,7 @@ fn lockdown_icacls_args(
 /// read the file. If the grant command then fails, that state is permanent.
 /// A single `/inheritance:r + grants` invocation is applied atomically, so
 /// a failure leaves the previous (readable) DACL untouched.
-fn path_lockdown_args(path: &Path, grants: &[&OsStr]) -> Vec<Vec<OsString>> {
+fn path_lockdown_args(path: &Path, grants: &[&OsStr], grant_mode: &str) -> Vec<Vec<OsString>> {
     let mut cmds = vec![vec![
         path.as_os_str().to_os_string(),
         OsString::from("/setowner"),
@@ -474,7 +512,7 @@ fn path_lockdown_args(path: &Path, grants: &[&OsStr]) -> Vec<Vec<OsString>> {
         OsString::from("/inheritance:r"),
     ];
     for grant in grants {
-        cmd.push(OsString::from("/grant"));
+        cmd.push(OsString::from(grant_mode));
         cmd.push(grant.to_os_string());
     }
     cmds.push(cmd);
@@ -492,7 +530,7 @@ fn exe_lockdown_args(exe: &Path, services: &[String]) -> Vec<Vec<OsString>> {
     let mut grants: Vec<OsString> = vec![admins, system];
     grants.extend(services.iter().map(|s| service_account_grant(s, "(RX)")));
     let grant_refs: Vec<&OsStr> = grants.iter().map(|g| g.as_os_str()).collect();
-    path_lockdown_args(exe, &grant_refs)
+    path_lockdown_args(exe, &grant_refs, "/grant")
 }
 
 /// Decode bytes printed by a console child process. Windows command-line
@@ -501,16 +539,16 @@ fn exe_lockdown_args(exe: &Path, services: &[String]) -> Vec<Vec<OsString>> {
 /// UTF-8; transcode via the system MultiByteToWideChar API so everything
 /// this process itself prints — terminals and the UAC elevation log
 /// included — stays standard UTF-8.
-fn console_text(bytes: &[u8]) -> String {
+fn console_text(bytes: &[u8], codepage: u32) -> std::borrow::Cow<'_, str> {
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_owned();
+        return s.into();
     }
-    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
     // SAFETY: `bytes` outlives both calls; the wide buffer is sized by the
     // query call and only the reported length is read back.
     unsafe {
         let len = MultiByteToWideChar(
-            CP_ACP,
+            codepage,
             0,
             bytes.as_ptr(),
             bytes.len() as i32,
@@ -518,11 +556,11 @@ fn console_text(bytes: &[u8]) -> String {
             0,
         );
         if len <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return String::from_utf8_lossy(bytes);
         }
         let mut wide = vec![0u16; len as usize];
         let written = MultiByteToWideChar(
-            CP_ACP,
+            codepage,
             0,
             bytes.as_ptr(),
             bytes.len() as i32,
@@ -530,30 +568,32 @@ fn console_text(bytes: &[u8]) -> String {
             len,
         );
         if written <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return String::from_utf8_lossy(bytes);
         }
-        wide.truncate(written as usize);
-        String::from_utf16_lossy(&wide)
+        String::from_utf16_lossy(&wide[..written as usize]).into()
     }
 }
 
-/// Re-emit a captured child process's output through this module's UTF-8
-/// stdio (JSON mode routes to stderr), keeping the elevation relay log
-/// decodable regardless of the child's codepage.
+/// Success is reported by the CLI, not the OS utility. Some tools
+/// put errors on stdout, so retain both diagnostic streams on failure.
 fn echo_child_output(output: &std::process::Output) {
-    let text = console_text(&output.stdout);
-    if !text.trim().is_empty() {
-        println!("{}", text.trim_end());
+    use windows_sys::Win32::Globalization::CP_ACP;
+    let emit = |bytes: &[u8]| {
+        let text = console_text(bytes, CP_ACP);
+        if !text.trim().is_empty() {
+            eprintln!("{}", text.trim_end());
+        }
+    };
+    if !output.status.success() {
+        emit(&output.stdout);
     }
-    let err_text = console_text(&output.stderr);
-    if !err_text.trim().is_empty() {
-        eprintln!("{}", err_text.trim_end());
-    }
+    emit(&output.stderr);
 }
 
 /// Run one `sc.exe` invocation; failures are fatal to the caller.
 fn run_sc(args: &[&str]) -> Result<()> {
     let output = std::process::Command::new("sc.exe")
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .args(args)
         .output()
         .with_context(|| format!("failed to run `sc.exe {}`", args.join(" ")))?;
@@ -670,6 +710,7 @@ pub fn replace_file_preserving_security(replacement: &Path, replaced: &Path) -> 
 /// lock down its files must not proceed (LocalSystem escalation risk).
 fn run_icacls(args: &[OsString]) -> Result<()> {
     let output = std::process::Command::new("icacls")
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .args(args)
         .output()
         .context("failed to run icacls")?;
@@ -703,27 +744,41 @@ pub fn install(opts: &ServiceInstallOptions) -> Result<()> {
             .with_context(|| format!("failed to create config directory {}", dir.display()))?;
     }
 
-    // Write the version stamp. It deliberately has no CLI editor: changing it
-    // requires reinstalling the service. No permission policy is stored —
-    // the CLI probes the config's actual writability instead.
-    std::fs::write(
-        version_path(&opts.config_path),
-        format!(
-            "# Written by `rathole-x service install`. Reinstall the service to change this.\n\
-             version = {}\n",
-            crate::cli::major_version()
-        ),
-    )
-    .context("failed to write version.toml")?;
+    let peers = crate::config_edit::list_installed_services()?;
+    crate::config_edit::check_install_target(&opts.name, &opts.config_path, &peers)?;
+    let has_neighbors = peers
+        .iter()
+        .any(|s| s.config.parent().is_some_and(|p| same_path(p, &dir)));
+    if has_neighbors {
+        crate::config_edit::check_version_compat(&opts.config_path)?;
+    }
+    let stamp = crate::config_edit::version_path(&opts.config_path);
+    if !has_neighbors || !stamp.try_exists()? {
+        crate::config_edit::write_atomic(
+            &stamp,
+            &format!(
+                "# Written by rathole-x service install.\nversion = {}\n",
+                crate::cli::major_version()
+            ),
+            crate::config_edit::WriteMode::Replace,
+        )
+        .context("failed to write version.toml")?;
+    }
 
-    // Self-install the binary next to the config so the service keeps a
-    // stable path even when the user moves or deletes the original file.
     let exe = std::env::current_exe().context("failed to resolve current executable path")?;
     let exe_name = exe
         .file_name()
-        .ok_or_else(|| anyhow!("current executable has no file name"))?;
+        .context("current executable has no file name")?;
     let installed_exe = dir.join(exe_name);
-    ensure_binary_copy(&exe, &installed_exe)?;
+    // Installing a second service is not an upgrade. Windows may also
+    // lock the deployed image while a neighboring service is running.
+    if !peers
+        .iter()
+        .any(|s| same_path(&s.executable, &installed_exe))
+        || !installed_exe.try_exists()?
+    {
+        ensure_binary_copy(&exe, &installed_exe)?;
+    }
 
     let service_name = scm_name(opts.role, &opts.name);
 
@@ -790,7 +845,7 @@ pub fn install(opts: &ServiceInstallOptions) -> Result<()> {
     // 1332), and nothing executes the binary before start, so registering
     // first does not weaken the lockdown. A lockdown failure rolls back the
     // registration so a retry does not hit ERROR_SERVICE_EXISTS.
-    let services = managed_service_names(&service_name);
+    let services = managed_service_names(&peers, &dir, &service_name);
     let lockdown = (|| -> Result<()> {
         for args in lockdown_icacls_args(
             &dir,
@@ -798,6 +853,7 @@ pub fn install(opts: &ServiceInstallOptions) -> Result<()> {
             &opts.config_path,
             &log_dir,
             &services,
+            &service_name,
             opts.allow_user_config,
         ) {
             run_icacls(&args)?;
@@ -879,8 +935,9 @@ fn ensure_binary_copy(source: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Write an `uninstall-<name>.bat` next to the installed binary so the
-/// service can be removed without the original binary. Purge is opt-in,
-/// matching the CLI.
+/// service can be removed without the original binary. Read the whole
+/// command block before uninstall deletes this script, then pause so the
+/// user can copy the backup path.
 fn write_uninstall_bat(
     installed_exe: &Path,
     config_path: &Path,
@@ -893,25 +950,19 @@ fn write_uninstall_bat(
         .unwrap_or(std::borrow::Cow::Borrowed("rathole-x.exe"));
     let config_name = config_path
         .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or(std::borrow::Cow::Borrowed("default.toml"));
+        .expect("validated config filename")
+        .to_string_lossy();
     let bat = installed_exe.with_file_name(format!("uninstall-{}.bat", name));
     let service = scm_name(role, name);
     let content = format!(
         "@echo off\r\n\
          setlocal\r\n\
          echo Uninstalling {service} ...\r\n\
-         \"%~dp0{exe}\" service uninstall --yes --name \"{name}\" --config \"%~dp0{config}\"\r\n\
-         if errorlevel 1 goto :failed\r\n\
-         echo.\r\n\
-         echo Done. To also delete the configuration, run:\r\n\
-         echo   \"%~dp0{exe}\" service uninstall --yes --purge --name \"{name}\" --config \"%~dp0{config}\"\r\n\
-         del \"%~f0\"\r\n\
-         goto :eof\r\n\
-         :failed\r\n\
-         echo.\r\n\
-         echo Uninstall failed. Right-click this file and choose \"Run as administrator\".\r\n\
-         pause\r\n",
+         (\r\n\
+         \"%~dp0{exe}\" service uninstall --name \"{name}\" --config \"%~dp0{config}\"\r\n\
+         if errorlevel 1 echo Uninstall did not complete.\r\n\
+         pause\r\n\
+         )\r\n",
         service = service,
         name = name,
         exe = exe_name,
@@ -922,80 +973,18 @@ fn write_uninstall_bat(
     }
 }
 
-/// Stop (best-effort, waiting up to [`STOP_WAIT_TIMEOUT`]) and delete the
-/// service that owns `config_path`. The SCM name is derived from the config
-/// role and file stem; when the config is unreadable, both role variants are
-/// tried. File cleanup: the config file is kept unless `purge`; version.toml is
-/// removed when no other service config remains in the directory.
-pub fn uninstall(config_path: &Path, purge: bool) -> Result<()> {
-    let name = config_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default")
-        .to_string();
-
-    let role = std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|c| toml::from_str::<crate::config::Config>(&c).ok())
-        .map(|c| {
-            if c.client.is_some() {
-                crate::config_edit::ServiceRole::Client
-            } else {
-                crate::config_edit::ServiceRole::Server
-            }
-        });
-
+/// Stop and remove exactly the registered role, even if the file has been
+/// changed, deleted or made unreadable since installation.
+pub(crate) fn uninstall(target: &InstalledService) -> Result<()> {
+    let name = scm_name(target.role, &target.name);
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("failed to open the service control manager (elevated rights required)")?;
-
-    let open = |service_name: &str| {
-        manager.open_service(
-            service_name,
+    let service = manager
+        .open_service(
+            &name,
             ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
         )
-    };
-
-    let service =
-        match &role {
-            Some(role) => {
-                let primary = scm_name(*role, &name);
-                match open(&primary) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let alt_role = match role {
-                            crate::config_edit::ServiceRole::Client => {
-                                crate::config_edit::ServiceRole::Server
-                            }
-                            crate::config_edit::ServiceRole::Server => {
-                                crate::config_edit::ServiceRole::Client
-                            }
-                        };
-                        open(&scm_name(alt_role, &name)).map_err(|e| match e {
-                            ServiceError::Winapi(io_err)
-                                if io_err.raw_os_error()
-                                    == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
-                            {
-                                anyhow!("service '{}' does not exist", primary)
-                            }
-                            other => anyhow!(other)
-                                .context(format!("failed to open service '{}'", primary)),
-                        })?
-                    }
-                }
-            }
-            None => {
-                // Config unreadable: try both role variants.
-                let a = scm_name(crate::config_edit::ServiceRole::Client, &name);
-                let b = scm_name(crate::config_edit::ServiceRole::Server, &name);
-                match open(&a).or_else(|_| open(&b)) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Err(anyhow!(e)
-                            .context(format!("failed to open service '{}' or '{}'", a, b)))
-                    }
-                }
-            }
-        };
+        .with_context(|| format!("failed to open service '{name}'"))?;
 
     let status = service
         .query_status()
@@ -1037,18 +1026,16 @@ pub fn uninstall(config_path: &Path, purge: bool) -> Result<()> {
         Err(e) => return Err(anyhow!(e)).context("failed to delete service"),
     }
 
-    remove_service_files(config_path, purge);
-
-    info!("service for '{}' uninstalled", name);
+    info!("service '{}' uninstalled", name);
     Ok(())
 }
 
-/// Remove the service-managed files. The config file and stale atomic-write
-/// temp files only when `purge` is set; version.toml when no other service
-/// config remains in the directory; the per-service uninstall helper bat
-/// always (the service is gone). Errors are logged, never fatal: the SCM
-/// registration is already deleted when this runs.
-fn remove_service_files(config_path: &Path, purge: bool) {
+/// Configuration deletion is handled by the shared backup-first workflow.
+pub(crate) fn remove_service_files(
+    config_path: &Path,
+    name: &str,
+    last_in_dir: bool,
+) -> Result<()> {
     // Bare relative paths (`-c x.toml`) have an empty parent: fall back to
     // the current directory so temp-file cleanup and the version.toml
     // last-service check still run.
@@ -1063,53 +1050,37 @@ fn remove_service_files(config_path: &Path, purge: bool) {
         .file_stem()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let bat = dir.join(format!("uninstall-{}.bat", stem));
+    let bat = dir.join(format!("uninstall-{name}.bat"));
     match std::fs::remove_file(&bat) {
         Ok(()) => info!("removed helper script {}", bat.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("failed to remove {}: {}", bat.display(), e),
     }
 
-    if purge {
-        match std::fs::remove_file(config_path) {
-            Ok(()) => info!("removed config {}", config_path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("failed to remove {}: {}", config_path.display(), e),
-        }
-
-        // Stale temp files from interrupted atomic writes. write_atomic
-        // names them `<stem>.tmp<pid>` (with_extension replaces the `.toml`
-        // extension), so match on the file stem, not the full file name.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(&format!("{}.tmp", stem)) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+    // Remove only the exact <stem>.tmp<pid> pattern from write_atomic.
+    let prefix = format!("{stem}.tmp");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
 
-    // version.toml goes with the last service: remove it when no OTHER
-    // service config remains in the directory.
-    let others_remain = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries.flatten().any(|e| {
-                let p = e.path();
-                p.file_name() != config_path.file_name()
-                    && p.file_stem().and_then(|s| s.to_str()) != Some("version")
-                    && p.extension().and_then(|x| x.to_str()) == Some("toml")
-            })
-        })
-        .unwrap_or(false);
-    if !others_remain {
-        let vp = version_path(config_path);
+    if last_in_dir {
+        let vp = crate::config_edit::version_path(config_path);
         match std::fs::remove_file(&vp) {
             Ok(()) => info!("removed version stamp {}", vp.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!("failed to remove {}: {}", vp.display(), e),
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1346,20 +1317,27 @@ pub fn install_service(
     config_path: &Path,
 ) -> Result<()> {
     let service_name = scm_name(role, name);
-    println!("Installing {} service '{}':", role.key(), name);
-    println!("  Service:     {}", service_name);
-    println!("  Config:      {}", config_path.display());
-    if args.allow_user_config {
-        println!("  Access:      normal users may edit the config (no UAC)");
-    } else {
-        println!("  Access:      admin-only config; edits elevate via UAC");
-    }
-    println!("  Auto start:  enabled (boot)");
-
     if !is_elevated() {
-        println!("Requesting administrator rights (UAC)...");
-        elevate_and_replay()?;
-        return Ok(());
+        ui_println!(
+            Warning,
+            "Requesting administrator rights (UAC) to install the service..."
+        );
+        return elevate_and_replay();
+    }
+    ui_println!(
+        Command,
+        "Installing {} service '{}' with automatic startup.",
+        role.key(),
+        name
+    );
+    ui_println!(Muted, "Config: {}", config_path.display());
+    if args.allow_user_config {
+        ui_println!(Warning, "Non-admin users can edit this config.");
+    } else {
+        ui_println!(
+            Muted,
+            "Only administrators can edit the config; changes may request UAC."
+        );
     }
 
     install(&ServiceInstallOptions {
@@ -1368,212 +1346,191 @@ pub fn install_service(
         config_path: config_path.to_path_buf(),
         allow_user_config: args.allow_user_config,
     })?;
-    println!("Service '{}' installed and started", service_name);
-    println!(
-        "Run `rathole-x status --name {}` to inspect, `rathole-x config add --name {} ...` to configure (hot-reloaded).",
-        name, name
-    );
+    ui_println!(Success, "Service '{}' installed and started.", service_name);
+    ui_println!(Example, "Inspect: rathole-x status {name}");
+    ui_println!(Example, "Add forwards: rathole-x guide add --name {name}");
     Ok(())
 }
 
-/// CLI flow for `rathole-x service uninstall`: print the plan in the caller's
-/// window. When the service is already gone the leftover files are removed
-/// WITHOUT elevation; otherwise the elevated phase removes the service.
-/// After a normal uninstall the kept config is left user-deletable.
-pub fn uninstall_service(args: &UninstallArgs, config_path: &Path) -> Result<()> {
-    let name = config_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default")
-        .to_string();
-
-    println!("Uninstalling service '{}':", name);
-    if args.purge {
-        println!("  Config:      will be removed ({})", config_path.display());
-    } else {
-        println!("  Config:      will be kept ({})", config_path.display());
+/// Only the process performing the uninstall creates backups. In particular
+/// the caller must not stage a second copy before launching the UAC child.
+pub(crate) fn prepare_uninstall(
+    registered: bool,
+    config: &Path,
+    args: &crate::cli::UninstallArgs,
+) -> Result<bool> {
+    if is_elevated() {
+        return Ok(false);
     }
-
-    let role = std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|c| toml::from_str::<crate::config::Config>(&c).ok())
-        .map(|c| {
-            if c.client.is_some() {
-                crate::config_edit::ServiceRole::Client
-            } else {
-                crate::config_edit::ServiceRole::Server
+    if !registered {
+        match std::fs::symlink_metadata(config) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot inspect {}", config.display()))
             }
-        });
-
-    let exists = match &role {
-        Some(r) => service_exists(&scm_name(*r, &name)),
-        None => {
-            service_exists(&scm_name(crate::config_edit::ServiceRole::Client, &name))
-                || service_exists(&scm_name(crate::config_edit::ServiceRole::Server, &name))
+        };
+        match open_uninstall_file(config, true) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot open {}", config.display())),
         }
+    }
+    ui_println!(
+        Warning,
+        "Requesting administrator rights (UAC) to back up and uninstall..."
+    );
+    // A selection made inside the terminal guide isn't in the original argv.
+    if let Some(name) = &args.name {
+        let mut command = vec![
+            "service".into(),
+            "uninstall".into(),
+            "--name".into(),
+            OsString::from(name),
+        ];
+        if let Some(config) = &args.config {
+            command.extend([
+                "--config".into(),
+                std::path::absolute(config)?.into_os_string(),
+            ]);
+        }
+        if args.json {
+            command.push("--json".into());
+        }
+        let output = relaunch_elevated_wait(&command)?;
+        replay_elevated_output(&output)?;
+    } else {
+        elevate_and_replay()?;
+    }
+    Ok(true)
+}
+
+/// Set the DACL at creation, before any plaintext is written. Unlike a
+/// default temp directory, this also protects backups under a shared TEMP.
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let sid = token_user_sid_string().context("cannot identify the backup owner")?;
+    let sddl = to_wide(OsStr::new(&format!(
+        "D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+    )));
+    let path = to_wide(path.as_os_str());
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: both strings are nul-terminated. CreateDirectoryW copies the
+    // descriptor, which we free exactly once after capturing any OS error.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error()).context("failed to build backup ACL");
+        }
+        let security = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = if CreateDirectoryW(path.as_ptr(), &security) == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        LocalFree(descriptor);
+        result.context("failed to create private backup directory")
+    }
+}
+
+pub(crate) fn open_uninstall_file(
+    path: &Path,
+    for_deletion: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
     };
+    // Hold the file stable during comparison; delete the verified handle,
+    // not a potentially different file resolved by path a second time.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | if for_deletion { DELETE } else { 0 })
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
 
-    if !exists {
-        // Service already gone: clean the files directly, no UAC needed.
-        println!(
-            "Service '{}' is not installed; removing leftover files without elevation.",
-            name
-        );
-        remove_service_files(config_path, args.purge);
-        // Best effort, matching the elevated path: a kept config should stay
-        // readable/deletable by the user (fails silently without rights).
-        if !args.purge {
-            grant_users_modify(config_path);
-        }
-        if args.purge {
-            println!("Done. Leftover files and the config removed.");
-        } else {
-            println!("Done. Leftover files removed; config kept.");
-        }
-        return Ok(());
-    }
-
-    if !is_elevated() {
-        println!("Requesting administrator rights (UAC)...");
-        elevate_and_replay()?;
-        return Ok(());
-    }
-
-    uninstall(config_path, args.purge)?;
-    // Leave the kept config user-deletable after a normal uninstall. The
-    // helper bat was already deleted by remove_service_files: granting
-    // Users modify on it would leave a "run as administrator" script a
-    // standard user could rewrite.
-    if !args.purge {
-        grant_users_modify(config_path);
-    }
-    println!("Service '{}' stopped and removed", name);
-    if args.purge {
-        println!("  Config:      removed ({})", config_path.display());
-    } else {
-        println!(
-            "  Config:      kept (user-deletable) ({})",
-            config_path.display()
-        );
+pub(crate) fn delete_config(_path: &Path, verified: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO_EX,
+    };
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: the live file owns a DELETE-capable handle and the buffer
+    // matches FileDispositionInfoEx. This does not change the file's ACL.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            verified.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// `rathole-x service uninstall --all`: remove every installed service and
-/// the shared binary. `--purge` additionally removes every service config.
-pub fn uninstall_all(args: &UninstallArgs) -> Result<()> {
-    let services = crate::config_edit::list_installed_services()?;
-    if services.is_empty() {
-        println!("No installed services to remove.");
-        return Ok(());
-    }
-
-    if !is_elevated() {
-        println!("Requesting administrator rights (UAC) to remove all services...");
-        elevate_and_replay()?;
-        return Ok(());
-    }
-
-    let dir = crate::config_edit::config_dir();
-    let mut removed = 0usize;
-    for (name, _role) in &services {
-        let path = dir.join(format!("{}.toml", name));
-        // The role parsed from the config may be stale (role section edited
-        // by hand after install): check BOTH role variants, otherwise the
-        // old-role service would be orphaned while its config is deleted.
-        let exists = service_exists(&scm_name(crate::config_edit::ServiceRole::Client, name))
-            || service_exists(&scm_name(crate::config_edit::ServiceRole::Server, name));
-        if exists {
-            // uninstall() itself also falls back to the other role when the
-            // primary SCM name does not open.
-            uninstall(&path, args.purge)?;
-        } else {
-            remove_service_files(&path, args.purge);
-        }
-        if !args.purge {
-            // Match single-service uninstall: a kept config stays user-owned
-            // and deletable after the protected service is gone.
-            grant_users_modify(&path);
-        }
-        removed += 1;
-    }
-
-    // Leftover per-service bats and the shared binary (best effort).
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if (fname.starts_with("uninstall-") && fname.ends_with(".bat"))
-                || fname == "uninstall.bat"
-                || fname == "rathole-x.exe"
-            {
-                let _ = std::fs::remove_file(entry.path());
+pub(crate) fn remove_shared_binaries(services: &[InstalledService]) -> Result<()> {
+    for (index, target) in services.iter().enumerate() {
+        let remaining = &services[index + 1..];
+        if !remaining
+            .iter()
+            .any(|s| same_path(&s.executable, &target.executable))
+        {
+            if let Err(e) = std::fs::remove_file(&target.executable) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("failed to remove {}: {}", target.executable.display(), e);
+                }
             }
         }
     }
-    println!(
-        "Removed {} service(s) and the shared binary in {} (configs {}).",
-        removed,
-        dir.display(),
-        if args.purge { "removed" } else { "kept" }
-    );
     Ok(())
 }
 
 /// `rathole-x service start|stop|restart` — drive the SCM state of installed
 /// services. Requires elevation (SCM Start/Stop are admin-only).
-pub fn control_service(cmd: crate::cli::ServiceCmd) -> Result<()> {
-    use crate::cli::ServiceCmd::*;
-    let (action, args) = match cmd {
-        Start(a) => ("start", a),
-        Stop(a) => ("stop", a),
-        Restart(a) => ("restart", a),
-        // Install/Uninstall/Run are handled by the dispatch layer.
-        _ => unreachable!("only start/stop/restart reach control_service"),
+pub(crate) fn control_service(action: &str, targets: &[InstalledService]) -> Result<()> {
+    let label = match action {
+        "start" => "Start",
+        "stop" => "Stop",
+        "restart" => "Restart",
+        _ => unreachable!(),
     };
-
-    let targets: Vec<(String, crate::config_edit::ServiceRole)> = if args.all {
-        crate::config_edit::list_installed_services()?
-    } else {
-        let path = crate::config_edit::resolve_service_config(None, args.name.as_deref())?;
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("default")
-            .to_string();
-        let role = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| toml::from_str::<crate::config::Config>(&c).ok())
-            .map(|c| {
-                if c.client.is_some() {
-                    crate::config_edit::ServiceRole::Client
-                } else {
-                    crate::config_edit::ServiceRole::Server
-                }
-            })
-            .ok_or_else(|| anyhow!("cannot determine the role of {}", path.display()))?;
-        vec![(name, role)]
-    };
-    if targets.is_empty() {
-        bail!("no installed services");
-    }
-
-    let names = targets
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    println!("Will {}: {}", action, names);
-
     if !is_elevated() {
-        println!("Requesting administrator rights (UAC)...");
+        let names = targets
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui_println!(
+            Warning,
+            "{} requires administrator rights (UAC): {}",
+            label,
+            names
+        );
         elevate_and_replay()?;
         return Ok(());
     }
 
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("failed to open the service control manager (elevated rights required)")?;
-    for (name, role) in &targets {
-        let scm = scm_name(*role, name);
+    for target in targets {
+        let scm = scm_name(target.role, &target.name);
         let service = manager
             .open_service(
                 &scm,
@@ -1595,7 +1552,7 @@ pub fn control_service(cmd: crate::cli::ServiceCmd) -> Result<()> {
             }
             _ => unreachable!(),
         }
-        println!("{}ed '{}'", action, scm);
+        ui_println!(Success, "{} completed for '{}'.", label, scm);
     }
     Ok(())
 }
@@ -1603,19 +1560,26 @@ pub fn control_service(cmd: crate::cli::ServiceCmd) -> Result<()> {
 /// `rathole-x upgrade`: stop every service, replace the shared binary with
 /// the running one, start every service again.
 pub fn upgrade_binary() -> Result<()> {
+    let services = crate::config_edit::list_installed_services()?;
+    if services.is_empty() {
+        ui_println!(Warning, "No installed services; nothing to upgrade.");
+        return Ok(());
+    }
     if !is_elevated() {
-        println!("Requesting administrator rights (UAC) to update the installed binary...");
+        ui_println!(
+            Warning,
+            "Requesting administrator rights (UAC) to update the installed binary..."
+        );
         elevate_and_replay()?;
         return Ok(());
     }
 
-    let services = crate::config_edit::list_installed_services()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("failed to open the service control manager (elevated rights required)")?;
 
     // Stop everything so the shared binary can be replaced.
-    for (name, role) in &services {
-        let scm = scm_name(*role, name);
+    for target in &services {
+        let scm = scm_name(target.role, &target.name);
         if let Ok(service) = manager.open_service(
             &scm,
             ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP,
@@ -1629,41 +1593,33 @@ pub fn upgrade_binary() -> Result<()> {
     // Migrate services installed before the least-privilege change
     // (LocalSystem, unrestricted SID) while they are stopped. Best-effort:
     // a failed migration must not block the binary upgrade.
-    for (name, role) in &services {
-        migrate_service_hardening(&scm_name(*role, name));
+    for target in &services {
+        migrate_service_hardening(&scm_name(target.role, &target.name));
     }
 
     // Replace the shared binary. On failure, best-effort restart the
     // services we just stopped before returning the error, so a failed
     // upgrade never leaves every service down.
     let exe = std::env::current_exe().context("failed to resolve current executable path")?;
-    let exe_name = exe
-        .file_name()
-        .ok_or_else(|| anyhow!("current executable has no file name"))?;
-    let installed = crate::config_edit::config_dir().join(exe_name);
-    let service_names: Vec<String> = services
-        .iter()
-        .map(|(name, role)| scm_name(*role, name))
-        .collect();
-    let update_result = (|| -> Result<()> {
-        // Services installed before the least-privilege change have ACLs
-        // without any per-service SID grants; after the hardening migration
-        // above, such a service runs as LocalService + restricted SID and is
-        // DENIED its own config (degraded loop, no status endpoint) and log
-        // directory. Grant exactly the needed access, additively — existing
-        // ACLs and ownership stay untouched.
-        for (name, role) in &services {
-            grant_service_access(
-                &scm_name(*role, name),
-                &crate::config_edit::config_dir().join(format!("{}.toml", name)),
-            )?;
-        }
-        ensure_binary_copy(&exe, &installed)?;
-        // The replacement inherits the temp file's security descriptor;
-        // re-apply the binary lockdown so an upgrade can never leave a
-        // user-replaceable service binary behind.
-        for args in exe_lockdown_args(&installed, &service_names) {
-            run_icacls(&args)?;
+    let update_result = (|| {
+        for (index, target) in services.iter().enumerate() {
+            grant_service_access(&scm_name(target.role, &target.name), &target.config)?;
+            let installed = &target.executable;
+            if services[..index]
+                .iter()
+                .any(|s| same_path(&s.executable, installed))
+            {
+                continue;
+            }
+            let names: Vec<_> = services
+                .iter()
+                .filter(|s| same_path(&s.executable, installed))
+                .map(|s| scm_name(s.role, &s.name))
+                .collect();
+            ensure_binary_copy(&exe, installed)?;
+            for args in exe_lockdown_args(installed, &names) {
+                run_icacls(&args)?;
+            }
         }
         Ok(())
     })();
@@ -1680,9 +1636,9 @@ pub fn upgrade_binary() -> Result<()> {
     // Start everything again.
     let started = start_services_best_effort(&manager, &services);
 
-    println!(
-        "Updated {} and restarted {} service(s).",
-        installed.display(),
+    ui_println!(
+        Success,
+        "Updated the installed binary and restarted {} service(s).",
         started
     );
     Ok(())
@@ -1690,13 +1646,10 @@ pub fn upgrade_binary() -> Result<()> {
 
 /// Start every listed service, logging failures without stopping. Returns
 /// the number of services successfully started.
-fn start_services_best_effort(
-    manager: &ServiceManager,
-    services: &[(String, crate::config_edit::ServiceRole)],
-) -> usize {
+fn start_services_best_effort(manager: &ServiceManager, services: &[InstalledService]) -> usize {
     let mut started = 0usize;
-    for (name, role) in services {
-        let scm = scm_name(*role, name);
+    for target in services {
+        let scm = scm_name(target.role, &target.name);
         if let Ok(service) = manager.open_service(
             &scm,
             ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP,
@@ -1708,17 +1661,6 @@ fn start_services_best_effort(
         }
     }
     started
-}
-
-/// Whether a named SCM service exists (read-only query, no admin needed).
-fn service_exists(service_name: &str) -> bool {
-    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-    else {
-        return false;
-    };
-    manager
-        .open_service(service_name, ServiceAccess::QUERY_STATUS)
-        .is_ok()
 }
 
 /// Stop a service and wait until it reports Stopped (bounded).
@@ -1748,28 +1690,6 @@ fn stop_and_wait(service: &windows_service::service::Service, name: &str) -> Res
             );
         }
         std::thread::sleep(STOP_POLL_INTERVAL);
-    }
-}
-
-/// Grant BUILTIN\Users modify rights on a file (used to leave post-uninstall
-/// leftovers user-deletable). Best effort; logged, never fatal.
-fn grant_users_modify(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .arg("/grant")
-        .arg("*S-1-5-32-545:M")
-        .status();
-    match status {
-        Ok(s) if s.success() => info!("granted Users modify on {}", path.display()),
-        Ok(s) => warn!(
-            "icacls failed granting Users modify on {} (exit {})",
-            path.display(),
-            s
-        ),
-        Err(e) => warn!("failed to run icacls on {}: {}", path.display(), e),
     }
 }
 
@@ -1815,18 +1735,164 @@ fn grant_service_access(service: &str, config: &Path) -> Result<()> {
     Ok(())
 }
 
+// The launch command contains only the absolute target and a random pipe ID.
+// Credentials never enter the elevated command line or the relay's log.
+const MAX_ADD_PLAN: usize = 1024 * 1024;
+const ADD_PIPE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn add_pipe_name(id: u128) -> String {
+    format!(r"\\.\pipe\rathole-x-add-{id:032x}")
+}
+
+fn create_add_pipe(id: u128) -> Result<NamedPipeServer> {
+    tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .access_inbound(false)
+        .reject_remote_clients(true)
+        .create(add_pipe_name(id))
+        .context("failed to create the interactive configuration pipe")
+}
+
+async fn send_add_plan(pipe: &mut NamedPipeServer, child: u32, bytes: &[u8]) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+    pipe.connect().await?;
+    let mut pid = 0;
+    // SAFETY: the connected pipe owns its handle and pid is a writable DWORD.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot identify the elevated writer");
+    }
+    if child == 0 || pid != child {
+        bail!("refusing to send configuration to an unexpected process");
+    }
+    pipe.write_u32(bytes.len() as u32).await?;
+    pipe.write_all(bytes).await?;
+    pipe.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn receive_add_plan<T: serde::de::DeserializeOwned>(id: u128) -> Result<T> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
+
+    // Never let a lower-privilege pipe server impersonate this process.
+    let mut pipe = ClientOptions::new()
+        .write(false)
+        .security_qos_flags(SECURITY_ANONYMOUS)
+        .open(add_pipe_name(id))
+        .context("failed to connect to the interactive configuration window")?;
+    tokio::time::timeout(ADD_PIPE_TIMEOUT, async {
+        let len = pipe.read_u32().await? as usize;
+        if len > MAX_ADD_PLAN {
+            bail!("interactive configuration exceeds the size limit");
+        }
+        let mut bytes = vec![0; len];
+        pipe.read_exact(&mut bytes).await?;
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid interactive configuration"))
+    })
+    .await
+    .context("timed out receiving the interactive configuration")?
+}
+
+pub(crate) async fn elevate_add_if_needed(
+    path: &Path,
+    plan: &impl serde::Serialize,
+    install: Option<(&str, crate::config_edit::ServiceRole)>,
+) -> Result<bool> {
+    if is_elevated() || (install.is_none() && crate::config_edit::writable_by_current_user(path)) {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(plan)?;
+    if bytes.len() > MAX_ADD_PLAN {
+        bail!("Too many forwards for one request; split them into smaller batches");
+    }
+    let id = rand::random::<u128>();
+    let mut pipe = create_add_pipe(id)?;
+    let args: Vec<OsString> = if let Some((name, role)) = install {
+        vec![
+            "service".into(),
+            "install".into(),
+            role.key().into(),
+            "--name".into(),
+            name.into(),
+            "--yes".into(),
+            "--setup-pipe".into(),
+            id.to_string().into(),
+        ]
+    } else {
+        vec![
+            "config".into(),
+            "add".into(),
+            "--config".into(),
+            std::path::absolute(path)?.into_os_string(),
+            "--yes".into(),
+            "--add-pipe".into(),
+            id.to_string().into(),
+        ]
+    };
+    ui_println!(
+        Warning,
+        "Administrator rights are required. Approve the Windows UAC prompt to save."
+    );
+    let (started, pid) = tokio::sync::oneshot::channel();
+    let mut child = tokio::task::spawn_blocking(move || relaunch_elevated(&args, Some(started)));
+    // Time only the transfer, not the human answering UAC. A cancelled
+    // launch drops the sender; propagate its original error below.
+    if let Ok(pid) = pid.await {
+        tokio::select! {
+            result = &mut child => {
+                result??;
+                return Ok(true);
+            }
+            sent = tokio::time::timeout(ADD_PIPE_TIMEOUT, send_add_plan(&mut pipe, pid, &bytes)) => {
+                sent.context("timed out sending the interactive configuration")??;
+            }
+        }
+    }
+    child.await??;
+    Ok(true)
+}
+
 /// Elevate (UAC) before the caller writes `path`, when its auth policy
 /// forbids user writes. Returns `true` when the elevated child already did
 /// the work (its output is replayed here) and the caller must exit without
 /// doing it again.
 pub fn elevate_for_config_if_needed(path: &Path) -> Result<bool> {
+    elevate_config(path, || std::env::args_os().skip(1).collect())
+}
+
+// The interactive selection isn't in argv. Never relaunch `guide` in the
+// hidden child. `--` protects forward names that look like relay flags.
+fn remove_command(path: &Path, entry: &str, endpoint: &str) -> Vec<OsString> {
+    vec![
+        "config".into(),
+        "remove".into(),
+        "--config".into(),
+        path.into(),
+        "--yes".into(),
+        "--expect-forward".into(),
+        endpoint.into(),
+        "--".into(),
+        entry.into(),
+    ]
+}
+
+pub(crate) fn elevate_remove_if_needed(path: &Path, args: &crate::cli::RemoveArgs) -> Result<bool> {
+    match &args.expect_forward {
+        Some(endpoint) => elevate_config(path, || remove_command(path, &args.entry, endpoint)),
+        None => elevate_for_config_if_needed(path),
+    }
+}
+
+fn elevate_config(path: &Path, args: impl FnOnce() -> Vec<OsString>) -> Result<bool> {
     if !crate::config_edit::writable_by_current_user(path) && !is_elevated() {
-        if crate::is_json_mode() {
-            eprintln!("Requesting administrator rights (UAC) to modify the service config...");
-        } else {
-            println!("Requesting administrator rights (UAC) to modify the service config...");
-        }
-        let output = relaunch_elevated_wait(&std::env::args_os().skip(1).collect::<Vec<_>>())?;
+        ui_println!(
+            Warning,
+            "Requesting administrator rights (UAC) to modify the service config..."
+        );
+        let output = relaunch_elevated_wait(&args())?;
         replay_elevated_output(&output)?;
         return Ok(true);
     }
@@ -1979,7 +2045,13 @@ fn token_user_sid_string() -> Option<String> {
 fn token_restricted_sid_strings() -> Vec<String> {
     with_process_token(|token| unsafe {
         let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenRestrictedSids, std::ptr::null_mut(), 0, &mut len);
+        let _ = GetTokenInformation(
+            token,
+            TokenRestrictedSids,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        );
         if len == 0 {
             return None;
         }
@@ -1995,10 +2067,7 @@ fn token_restricted_sid_strings() -> Vec<String> {
             return None;
         }
         let groups = &*(buf.as_ptr() as *const TOKEN_GROUPS);
-        let sids = std::slice::from_raw_parts(
-            groups.Groups.as_ptr(),
-            groups.GroupCount as usize,
-        );
+        let sids = std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize);
         Some(
             sids.iter()
                 .filter_map(|g| sid_to_string(g.Sid))
@@ -2156,6 +2225,65 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn confirmed_add_reaches_a_noninteractive_writer_without_losing_fields() {
+        let id = rand::random();
+        let mut pipe = create_add_pipe(id).unwrap();
+        let dir = std::env::temp_dir().join(format!("rathole add {id}"));
+        let path = dir.join("home.toml");
+        let args = crate::cli::AddArgs {
+            config: Some(path.clone()),
+            add_pipe: Some(id),
+            yes: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "side": "Client", "control_addr": "relay.example.com:2333", "noise": "None",
+            "entries": [
+                {"name":"ssh", "address":"127.0.0.1:22", "udp":false, "token":"a;b:c \"d\""},
+                {"name":"game", "address":"127.0.0.1:7777", "udp":true, "token":"other"}
+            ]
+        }))
+        .unwrap();
+        let (sent, saved) = tokio::join!(
+            send_add_plan(&mut pipe, std::process::id(), &bytes),
+            crate::config_edit::run_add(&args)
+        );
+        sent.unwrap();
+        saved.unwrap();
+        let config: crate::Config =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let client = config.client.unwrap();
+        assert_eq!(client.remote_addr, "relay.example.com:2333");
+        assert_eq!(
+            client.services["ssh"].token.as_deref().unwrap(),
+            "a;b:c \"d\""
+        );
+        assert_eq!(
+            client.services["game"].service_type,
+            crate::config::ServiceType::Udp
+        );
+    }
+
+    #[tokio::test]
+    async fn add_pipe_refuses_an_unexpected_reader_before_sending_credentials() {
+        let id = rand::random();
+        let mut pipe = create_add_pipe(id).unwrap();
+        let mut reader = tokio::net::windows::named_pipe::ClientOptions::new()
+            .write(false)
+            .open(add_pipe_name(id))
+            .unwrap();
+        let result = send_add_plan(&mut pipe, std::process::id() + 1, b"secret").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected process"));
+        drop(pipe);
+        let mut buf = [0; 8];
+        assert_eq!(reader.read(&mut buf).await.unwrap_or(0), 0);
+    }
+
     /// Regression probe for the hardened service account: a service running
     /// as LocalService with a write-restricted per-service SID
     /// (`sc sidtype restricted`) must still be able to create the runtime
@@ -2202,7 +2330,10 @@ mod tests {
             return;
         }
         // S-1-5-11 = Authenticated Users; disabled to simulate LocalService.
-        let au_str: Vec<u16> = OsStr::new("S-1-5-11").encode_wide().chain(Some(0)).collect();
+        let au_str: Vec<u16> = OsStr::new("S-1-5-11")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let mut au_sid: *mut core::ffi::c_void = std::ptr::null_mut();
         let ok = unsafe { ConvertStringSidToSidW(au_str.as_ptr(), &mut au_sid) };
         if ok == 0 {
@@ -2265,15 +2396,11 @@ mod tests {
             // the follow-up instance created after the first client connects
             // (access-checked against the existing pipe object — the
             // regression this probe defends).
-            let endpoint = crate::runtime_status::endpoint_for_config(
-                &std::env::temp_dir().join(format!(
-                    "rathole-x-restricted-probe-{}.toml",
-                    std::process::id()
-                )),
-            );
-            let first = create_status_pipe(&endpoint, true).expect(
-                "a write-restricted service token must be able to create the status pipe",
-            );
+            let endpoint = crate::runtime_status::endpoint_for_config(&std::env::temp_dir().join(
+                format!("rathole-x-restricted-probe-{}.toml", std::process::id()),
+            ));
+            let first = create_status_pipe(&endpoint, true)
+                .expect("a write-restricted service token must be able to create the status pipe");
             let second = create_status_pipe(&endpoint, false);
 
             RevertToSelf();
@@ -2373,9 +2500,8 @@ mod tests {
         );
 
         let bat = std::fs::read_to_string(dir.join("uninstall-relay.bat")).unwrap();
-        assert!(bat.contains("service uninstall --yes --name \"relay\""));
+        assert!(bat.contains("service uninstall --name \"relay\""));
         assert!(bat.contains("--config \"%~dp0cfg.toml\""));
-        assert!(bat.contains("--purge"), "purge hint documented in the bat");
         assert!(bat.contains("rathole-x.exe"));
         assert!(
             bat.contains("rathole-x-server-relay"),
@@ -2403,44 +2529,19 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_keeps_config_removes_auth() {
-        let dir = std::env::temp_dir().join("rathole-x-uninstall-keep");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn uninstall_cleans_only_its_helper_and_atomic_temps() {
+        let dir = std::env::temp_dir().join(format!("rx-uninstall-{:016x}", rand::random::<u64>()));
         let config = setup(&dir);
-
-        remove_service_files(&config, false);
-
-        assert!(config.exists(), "config kept without --purge");
-        assert!(
-            !dir.join("version.toml").exists(),
-            "version.toml always removed"
-        );
-        assert!(
-            dir.join("config.tmp4242").exists(),
-            "tmp files kept without --purge"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn uninstall_purge_removes_everything() {
-        let dir = std::env::temp_dir().join("rathole-x-uninstall-purge");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = setup(&dir);
-
-        remove_service_files(&config, true);
-
-        assert!(!config.exists(), "config removed with --purge");
-        assert!(!dir.join("version.toml").exists());
-        assert!(
-            !dir.join("config.tmp4242").exists(),
-            "stale write_atomic tmp files removed with --purge"
-        );
-        assert!(
-            dir.join("config.toml.tmp4242").exists(),
-            "names write_atomic never produces are left alone"
-        );
-        std::fs::remove_dir_all(&dir).ok();
+        let bat = dir.join("uninstall-config.bat");
+        std::fs::write(&bat, "@echo off").unwrap();
+        std::fs::write(dir.join("config.tmp.notes"), "keep").unwrap();
+        remove_service_files(&config, "config", false).unwrap();
+        assert!(!bat.exists());
+        assert!(!dir.join("config.tmp4242").exists());
+        assert!(dir.join("config.tmp.notes").exists());
+        assert!(dir.join("config.toml.tmp4242").exists());
+        assert!(dir.join("version.toml").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2450,24 +2551,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let auth = dir.join("version.toml");
         std::fs::write(&auth, "y").unwrap();
-        // Config file gone (purged earlier); only version.toml remains
-        remove_service_files(&dir.join("config.toml"), true);
+        // Config file gone; only version.toml remains.
+        remove_service_files(&dir.join("config.toml"), "config", true).unwrap();
         assert!(!auth.exists(), "version.toml removed with the last service");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn uninstall_removes_helper_bat_even_when_keeping_config() {
-        let dir = std::env::temp_dir().join("rathole-x-uninstall-bat");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = setup(&dir);
-        let bat = dir.join("uninstall-config.bat");
-        std::fs::write(&bat, "@echo off").unwrap();
-
-        remove_service_files(&config, false);
-
-        assert!(!bat.exists(), "helper bat removed with the service");
-        assert!(config.exists(), "config kept without --purge");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2485,6 +2571,73 @@ mod tests {
         ensure_binary_copy(&alias, &f).unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"x");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn native_tool_text_decodes_gbk_without_corrupting_utf8() {
+        let gbk = b"\xd2\xd1\xb4\xa6\xc0\xed\xb5\xc4\xce\xc4\xbc\xfe: C:\\test.toml";
+        assert_eq!(console_text(gbk, 936), r"已处理的文件: C:\test.toml");
+        let utf8 = "已处理的文件: C:\\目录\\test.toml";
+        assert_eq!(console_text(utf8.as_bytes(), 936), utf8);
+    }
+
+    #[tokio::test]
+    async fn guided_remove_relay_pins_the_selected_forward_and_rejects_a_changed_endpoint() {
+        use crate::cli::{AddArgs, Cli, Commands, ConfigCmd};
+        use crate::config_edit::{list_services, run_add, run_remove};
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("rx remove {:032x}", rand::random::<u128>()));
+        let path = dir.join("relay.toml");
+        let name = "--color=never";
+        let args = AddArgs {
+            config: Some(path.clone()),
+            server_specs: vec![
+                format!("name:{name};bind:127.0.0.1:2222;token:private"),
+                "name:keep;bind:127.0.0.1:8080;token:other".into(),
+            ],
+            json: true,
+            ..Default::default()
+        };
+        run_add(&args).await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let forward = |endpoint| {
+            let command = remove_command(&path, name, endpoint);
+            let cli = Cli::try_parse_from(
+                std::iter::once(OsString::from("rathole-x")).chain(strip_relay_flags(&command)),
+            )
+            .unwrap();
+            let Some(Commands::Config {
+                cmd: ConfigCmd::Remove(r),
+            }) = cli.command
+            else {
+                panic!("expected a noninteractive removal");
+            };
+            assert!(r.yes && !r.json);
+            run_remove(&r, r.config.as_deref().unwrap())
+        };
+        assert!(forward("[server] udp · bind_addr 127.0.0.1:2222").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let removed = forward("[server] tcp · bind_addr 127.0.0.1:2222").unwrap();
+        assert_eq!(removed["removed"], name);
+        let remaining = list_services(&path).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relay_replaces_color_but_keeps_positional_data() {
+        for args in [
+            vec!["--color", "auto", "config", "remove", "--", "--color=never"],
+            vec!["config", "remove", "--color=always", "--", "--color=never"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            assert_eq!(
+                strip_relay_flags(&args),
+                ["config", "remove", "--", "--color=never"]
+            );
+        }
     }
 
     #[test]
@@ -2622,13 +2775,63 @@ mod tests {
     }
 
     #[test]
+    fn retained_configs_do_not_contribute_sids_or_own_shared_files() {
+        use crate::config_edit::{ensure_role_config, uninstalled_configs, ServiceRole};
+        let dir = std::env::temp_dir().join(format!("rx-acl-{:016x}", rand::random::<u64>()));
+        let old = dir.join("default.toml");
+        let config = dir.join("my_thinkpad.toml");
+        let exe = dir.join("rathole-x.exe");
+        ensure_role_config(&old, ServiceRole::Client).unwrap();
+        ensure_role_config(&config, ServiceRole::Client).unwrap();
+        let old_bytes = std::fs::read(&old).unwrap();
+        let owner = "rathole-x-client-my_thinkpad";
+        // A valid retained TOML is not a permission principal. A registered
+        // neighbor still needs the binary even if its config went missing.
+        let peers = [InstalledService {
+            name: "relay".into(),
+            role: ServiceRole::Server,
+            config: dir.join("relay.toml"),
+            executable: exe.clone(),
+        }];
+        let names = managed_service_names(&peers, &dir, owner);
+        let cmds =
+            lockdown_icacls_args(&dir, &exe, &config, &dir.join("logs"), &names, owner, false);
+        for cmd in &cmds {
+            assert!(!cmd_string(cmd).contains("rathole-x-client-default"));
+        }
+        assert!(cmd_string(&cmds[3]).contains("rathole-x-server-relay"));
+        assert!(cmd_string(&cmds[3]).contains(owner));
+        assert!(cmd_string(&cmds[5]).contains(owner));
+        assert!(!cmd_string(&cmds[5]).contains("rathole-x-server-relay"));
+        let marker = dir.join("version.toml");
+        crate::config_edit::write_atomic(
+            &marker,
+            "version = 0\n",
+            crate::config_edit::WriteMode::Replace,
+        )
+        .unwrap();
+        std::fs::remove_file(&config).unwrap();
+        remove_service_files(&config, "my_thinkpad", false).unwrap();
+        assert!(!config.exists());
+        assert!(marker.exists());
+        remove_service_files(&peers[0].config, "relay", true).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
+        assert_eq!(
+            uninstalled_configs(&dir, &[]).unwrap(),
+            [("default".into(), ServiceRole::Client)]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lockdown_args_restrict_dir_exe_and_config() {
         let dir = Path::new(r"C:\cfg");
         let exe = Path::new(r"C:\cfg\rathole-x.exe");
         let config = Path::new(r"C:\cfg\config.toml");
         let logs = Path::new(r"C:\cfg\logs");
         let services = vec!["rathole-x-server-default".to_owned()];
-        let cmds = lockdown_icacls_args(dir, exe, config, logs, &services, false);
+        let cmds = lockdown_icacls_args(dir, exe, config, logs, &services, &services[0], false);
 
         // Two invocations per path: /setowner, then one ATOMIC
         // /inheritance:r + grants (no /reset — see path_lockdown_args).
@@ -2655,7 +2858,7 @@ mod tests {
         // service SID only need read, and only Administrators edit by default.
         assert_eq!(
             cmd_string(&cmds[5]),
-            "/inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:R /grant *S-1-5-32-545:R /grant NT SERVICE\\rathole-x-server-default:(R)"
+            "/inheritance:r /grant:r *S-1-5-32-544:F /grant:r *S-1-5-18:R /grant:r *S-1-5-32-545:R /grant:r NT SERVICE\\rathole-x-server-default:(R)"
         );
         assert_eq!(cmds[6][0].as_os_str(), logs.as_os_str());
         assert_eq!(cmd_string(&cmds[6]), "/setowner *S-1-5-32-544");
@@ -2685,7 +2888,7 @@ mod tests {
         let config = Path::new(r"C:\cfg\config.toml");
         let logs = Path::new(r"C:\cfg\logs");
         let services = vec!["rathole-x-server-default".to_owned()];
-        let cmds = lockdown_icacls_args(dir, exe, config, logs, &services, true);
+        let cmds = lockdown_icacls_args(dir, exe, config, logs, &services, &services[0], true);
 
         assert_eq!(cmds.len(), 8);
         // Directory: grants are inheritable so the DACL rewrite propagates
@@ -2703,7 +2906,7 @@ mod tests {
         // ...and the config gets Users read+modify.
         assert_eq!(
             cmd_string(&cmds[5]),
-            "/inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:R /grant *S-1-5-32-545:R /grant NT SERVICE\\rathole-x-server-default:(R) /grant *S-1-5-32-545:M"
+            "/inheritance:r /grant:r *S-1-5-32-544:F /grant:r *S-1-5-18:R /grant:r *S-1-5-32-545:M /grant:r NT SERVICE\\rathole-x-server-default:(R)"
         );
     }
     #[tokio::test]

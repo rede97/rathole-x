@@ -103,35 +103,41 @@ echo "=== upgrade replaces the deployed binary and keeps services up ==="
 assert_file_mode "$BIN" "root:root 755"
 systemctl is-active --quiet "$UNIT" || fail "unit not active after upgrade"
 
-echo "=== uninstall --purge leaves nothing behind ==="
-/usr/local/bin/rathole-x service uninstall --purge --yes --name "$NAME"
+echo "=== failed backup leaves the service and its config intact ==="
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+cp "$CONF" "$WORK/expected"
+if TMPDIR="$WORK/expected" /usr/local/bin/rathole-x service uninstall --yes --name "$NAME"; then
+    fail "uninstall succeeded without a backup"
+fi
+systemctl is-active --quiet "$UNIT" || fail "backup failure stopped the service"
+cmp "$CONF" "$WORK/expected" || fail "backup failure changed the config"
+
+echo "=== uninstall reports a private backup and removes the original ==="
+OUT=$(TMPDIR="$WORK" /usr/local/bin/rathole-x service uninstall --yes --name "$NAME" --json)
+BACKUP=$(find "$WORK" -name "$NAME.toml" -type f)
+[ -f "$BACKUP" ] && cmp "$BACKUP" "$WORK/expected" || fail "backup missing or changed"
+echo "$OUT" | grep -Fq "\"backup_path\":\"$BACKUP\"" || fail "backup path not reported"
+assert_file_mode "$BACKUP" "root:root 600"
+assert_file_mode "$(dirname "$BACKUP")" "root:root 700"
 [ ! -e "$UNIT_FILE" ] || fail "unit file left behind"
 [ ! -e "$CONF" ] || fail "config left behind"
+[ ! -e /etc/rathole-x/version.toml ] || fail "last service left a version stamp"
 ! systemctl list-unit-files | grep -q "$UNIT" || fail "unit still registered"
 
-echo "=== kept config blocks a mismatched-role install ==="
-/usr/local/bin/rathole-x service install server --name "$NAME" --yes >/dev/null
-/usr/local/bin/rathole-x service uninstall --yes --name "$NAME" >/dev/null
-[ -e "$CONF" ] || fail "config was not kept by a normal uninstall"
-OUT=$(/usr/local/bin/rathole-x service install client --name "$NAME" --yes 2>&1 || true)
-echo "$OUT" | grep -qi "server config" \
-    || fail "install client over a kept server config was not rejected: $OUT"
-echo "mismatched-role install rejected: OK"
-
-echo "=== uninstall --purge removes a leftover config without a unit ==="
-/usr/local/bin/rathole-x service uninstall --purge --yes --name "$NAME"
-[ ! -e "$CONF" ] || fail "leftover config survived uninstall --purge"
-[ ! -e /etc/rathole-x/version.toml ] || fail "version.toml survived uninstall --purge"
-
-echo "=== uninstall --all keeps configs; --all --purge removes them ==="
-/usr/local/bin/rathole-x service install server --name "$NAME" --yes >/dev/null
-/usr/local/bin/rathole-x service uninstall --all --yes >/dev/null
-[ -e "$CONF" ] || fail "uninstall --all must keep configs"
-[ ! -e "$UNIT_FILE" ] || fail "unit file survived uninstall --all"
+echo "=== reinstall under another role and back up all services ==="
+/usr/local/bin/rathole-x service install client --name "$NAME" --yes >/dev/null
+/usr/local/bin/rathole-x service install server --name second --yes >/dev/null
+mkdir "$WORK/all"
+OUT=$(TMPDIR="$WORK/all" /usr/local/bin/rathole-x service uninstall --all --yes --json)
+for name in "$NAME" second; do
+    BACKUP=$(find "$WORK/all" -name "$name.toml" -type f)
+    [ -s "$BACKUP" ] || fail "no backup for $name"
+    echo "$OUT" | grep -Fq "\"backup_path\":\"$BACKUP\"" || fail "backup path missing for $name"
+    [ ! -e "/etc/rathole-x/$name.toml" ] || fail "$name config survived uninstall --all"
+done
+[ ! -e /etc/systemd/system/rathole-x-client-"$NAME".service ] || fail "client unit left behind"
+[ ! -e /etc/systemd/system/rathole-x-server-second.service ] || fail "server unit left behind"
 [ ! -e "$BIN" ] || fail "deployed binary survived uninstall --all"
-/usr/local/bin/rathole-x service install server --name "$NAME" --yes >/dev/null
-/usr/local/bin/rathole-x service uninstall --all --purge --yes >/dev/null
-[ ! -e "$CONF" ] || fail "config survived uninstall --all --purge"
-[ ! -e "$UNIT_FILE" ] || fail "unit file survived uninstall --all --purge"
 
 echo "=== ALL SYSTEMD CHECKS PASSED ==="

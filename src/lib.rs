@@ -1,3 +1,5 @@
+#[macro_use]
+pub mod output;
 mod cli;
 mod config;
 mod config_edit;
@@ -10,6 +12,7 @@ mod protocol;
 mod runtime_status;
 mod status;
 mod transport;
+mod uninstall;
 
 pub use cli::{Cli, Commands, RunArgs};
 pub use config::Config;
@@ -70,8 +73,14 @@ pub fn generate_keypair(_curve: KeypairType) -> Result<(String, String)> {
 fn genkey(curve: Option<KeypairType>) -> Result<()> {
     let (private_key, public_key) = generate_keypair(curve.unwrap_or(DEFAULT_CURVE))?;
 
-    println!("Private Key:\n{}\n", private_key);
-    println!("Public Key:\n{}", public_key);
+    println!(
+        "{}\n{private_key}\n",
+        output::Style::Warning.paint("Private Key:")
+    );
+    println!(
+        "{}\n{public_key}",
+        output::Style::Example.paint("Public Key:")
+    );
     Ok(())
 }
 
@@ -187,7 +196,7 @@ fn command_requests_json(cmd: &Commands) -> bool {
             cli::ServiceCmd::Run { .. } => false,
         },
         Commands::Upgrade(a) => a.json,
-        Commands::Run(_) | Commands::Genkey { .. } => false,
+        Commands::Run(_) | Commands::Genkey { .. } | Commands::Guide { .. } => false,
     }
 }
 
@@ -207,11 +216,12 @@ async fn dispatch_command(cmd: Commands, shutdown_rx: broadcast::Receiver<bool>)
             genkey(curve)?;
             Ok(Value::Null)
         }
+        Guide { action } => config_edit::wizard::guide(action).await,
         Config { cmd } => dispatch_config_command(cmd).await,
         Status(s) => status::run_status(&s),
-        Service { cmd } => dispatch_service_command(cmd),
+        Service { cmd } => dispatch_service_command(cmd).await,
         Upgrade(u) => {
-            confirm_action(u.yes, u.json, "upgrade", "Replace the installed rathole-x binary in place and restart every installed service. Proceed?")?;
+            confirm_action(u.yes, u.json, "upgrade", "Replace the installed rathole-x binary and restart every installed service. Proceed?")?;
             platform::upgrade_binary()?;
             Ok(json!({"action": "upgrade", "message": "binary upgraded"}))
         }
@@ -221,14 +231,7 @@ async fn dispatch_command(cmd: Commands, shutdown_rx: broadcast::Receiver<bool>)
 async fn dispatch_config_command(cmd: cli::ConfigCmd) -> Result<Value> {
     use cli::ConfigCmd::*;
     match cmd {
-        Add(a) => {
-            let path = config_edit::resolve_service_config(a.config.as_ref(), a.name.as_deref())?;
-            config_edit::check_version_compat(&path)?;
-            if platform::elevate_for_config_if_needed(&path)? {
-                return Ok(json!({"relayed": true}));
-            }
-            config_edit::run_add(&a, &path)
-        }
+        Add(a) => config_edit::run_add(&a).await,
         Remove(r) => {
             let path = config_edit::resolve_service_config(r.config.as_ref(), r.name.as_deref())?;
             config_edit::check_version_compat(&path)?;
@@ -237,12 +240,12 @@ async fn dispatch_config_command(cmd: cli::ConfigCmd) -> Result<Value> {
                 r.json,
                 "config remove",
                 &format!(
-                    "Remove service '{}' from {}. Proceed?",
-                    r.entry,
-                    path.display()
+                    "Remove forward '{1}' from {0} without uninstalling the service. Proceed?",
+                    path.display(),
+                    r.entry
                 ),
             )?;
-            if platform::elevate_for_config_if_needed(&path)? {
+            if platform::elevate_remove_if_needed(&path, &r)? {
                 return Ok(json!({"relayed": true}));
             }
             config_edit::run_remove(&r, &path)
@@ -272,7 +275,7 @@ async fn dispatch_config_command(cmd: cli::ConfigCmd) -> Result<Value> {
 
 /// Dispatches `rathole-x service <action>`: install, uninstall, control
 /// and the hidden SCM run entry.
-fn dispatch_service_command(cmd: cli::ServiceCmd) -> Result<Value> {
+async fn dispatch_service_command(cmd: cli::ServiceCmd) -> Result<Value> {
     use cli::ServiceCmd::*;
     match cmd {
         Install(i) => {
@@ -282,59 +285,47 @@ fn dispatch_service_command(cmd: cli::ServiceCmd) -> Result<Value> {
                     "A role is required: `service install server` or `service install client`"
                 ),
             };
-            let (name, config_path) = match &i.config {
-                Some(p) => {
-                    let path = std::env::current_dir()
-                        .context("failed to resolve the current directory for `--config`")?
-                        .join(p);
-                    let name = match &i.name {
-                        Some(n) => n.clone(),
-                        None => path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "cannot derive a service name from `{}`; pass `--name`",
-                                    path.display()
-                                )
-                            })?,
-                    };
-                    config_edit::validate_service_name(&name)?;
-                    (name, path)
-                }
-                None => config_edit::service_config_path(i.name.as_deref())?,
-            };
+            let (name, config_path) =
+                config_edit::service_config_path(i.name.as_deref(), i.config.as_deref())?;
+            config_edit::check_install_target(
+                &name,
+                &config_path,
+                &config_edit::list_installed_services()?,
+            )?;
             confirm_action(
                 i.yes,
                 i.json,
                 "install",
                 &format!(
-                    "Install a {} service '{}' (SCM name rathole-x-{}-{}) with config {}. Proceed?",
-                    role.key(),
-                    name,
+                    "Install and start the {} service '{}' using {}. Proceed?",
                     role.key(),
                     name,
                     config_path.display()
                 ),
             )?;
-            // Elevate BEFORE writing the skeleton config: when the target
-            // (or its parent directory) is not writable by the current user,
-            // ensure_role_config would fail before install_service's own
-            // elevation check ever runs. The elevated child re-runs the whole
-            // command line and performs the install there.
-            if platform::elevate_for_config_if_needed(&config_path)? {
-                return Ok(json!({"relayed": true}));
-            }
-            let created = config_edit::ensure_role_config(&config_path, role)?;
-            if created && !i.json {
-                println!(
-                    "Created {} config at {} (no services configured yet).",
-                    role.key(),
-                    config_path.display()
-                );
-            }
-            platform::install_service(&i, role, &name, &config_path)?;
+            let created = if i.setup_stdin || i.setup_pipe.is_some() {
+                // The installer runs elevated; the terminal guide explicitly relays
+                // its reviewed plan. Replaying argv alone would lose the token.
+                platform::require_setup_privileges()?;
+                let plan = config_edit::read_setup(role, i.setup_pipe).await?;
+                config_edit::install_configured(&i, role, &name, &config_path, &plan)?;
+                true
+            } else {
+                if platform::elevate_for_config_if_needed(&config_path)? {
+                    return Ok(json!({"relayed": true}));
+                }
+                let created = config_edit::ensure_role_config(&config_path, role)?;
+                if created && !i.json {
+                    ui_println!(
+                        Success,
+                        "Created {} config at {} (no forwards configured yet).",
+                        role.key(),
+                        config_path.display()
+                    );
+                }
+                platform::install_service(&i, role, &name, &config_path)?;
+                created
+            };
             Ok(json!({
                 "action": "install",
                 "names": [name],
@@ -344,90 +335,38 @@ fn dispatch_service_command(cmd: cli::ServiceCmd) -> Result<Value> {
                 "message": "service installed",
             }))
         }
-        Uninstall(u) => {
-            if u.all {
-                let names: Vec<String> = config_edit::list_installed_services()?
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect();
-                confirm_action(
-                    u.yes,
-                    u.json,
-                    "uninstall",
-                    &format!(
-                        "Remove EVERY installed rathole-x service ({}){} and the shared binary. Proceed?",
-                        if names.is_empty() { "none".to_owned() } else { names.join(", ") },
-                        if u.purge { ", every config" } else { ", keeping configs" }
-                    ),
-                )?;
-                platform::uninstall_all(&u)?;
-                return Ok(json!({
-                    "action": "uninstall",
-                    "names": names,
-                    "all": true,
-                    "purge": u.purge,
-                    "message": "all services uninstalled",
-                }));
-            }
-            let config_path =
-                config_edit::resolve_service_config(u.config.as_ref(), u.name.as_deref())?;
-            let name = config_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("?")
-                .to_owned();
-            confirm_action(
-                u.yes,
-                u.json,
-                "uninstall",
-                &format!(
-                    "Uninstall service '{}' (config {}){}. Proceed?",
-                    name,
-                    config_path.display(),
-                    if u.purge {
-                        " and delete its config file"
-                    } else {
-                        ""
-                    }
-                ),
-            )?;
-            platform::uninstall_service(&u, &config_path)?;
-            Ok(json!({
-                "action": "uninstall",
-                "names": [name],
-                "purge": u.purge,
-                "message": "service uninstalled",
-            }))
-        }
+        Uninstall(u) => uninstall::run(u),
         Run { config } => {
             platform::run_service(config)?;
             Ok(Value::Null)
         }
         other => {
-            let (action, names, all) = match &other {
-                Start(args) => ("start", service_action_names(args)?, args.all),
-                Stop(args) => ("stop", service_action_names(args)?, args.all),
-                Restart(args) => ("restart", service_action_names(args)?, args.all),
+            let (action, args) = match &other {
+                Start(args) => ("start", args),
+                Stop(args) => ("stop", args),
+                Restart(args) => ("restart", args),
                 _ => unreachable!("install, uninstall, and run are handled above"),
             };
-            platform::control_service(other)?;
+            let installed = config_edit::list_installed_services()?;
+            let targets = if args.all {
+                installed.as_slice()
+            } else {
+                std::slice::from_ref(config_edit::select_service(
+                    &installed,
+                    args.name.as_deref(),
+                )?)
+            };
+            if targets.is_empty() {
+                bail!("No installed services");
+            }
+            platform::control_service(action, targets)?;
             Ok(json!({
                 "action": action,
-                "names": names,
-                "all": all,
+                "names": targets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                "all": args.all,
                 "message": "ok",
             }))
         }
-    }
-}
-
-fn service_action_names(args: &cli::ServiceArgs) -> Result<Vec<String>> {
-    match &args.name {
-        Some(name) => Ok(vec![name.clone()]),
-        None => Ok(config_edit::list_installed_services()?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()),
     }
 }
 
@@ -449,7 +388,7 @@ fn confirm_action(yes: bool, json: bool, subcommand: &str, summary: &str) -> Res
             subcommand
         );
     }
-    let confirmed = dialoguer::Confirm::new()
+    let confirmed = dialoguer::Confirm::with_theme(output::prompt_theme())
         .with_prompt(summary.to_string())
         .default(false)
         .interact()

@@ -10,10 +10,7 @@ use crate::cli::StatusArgs;
 use crate::config::{ClientConfig, Config, ServerConfig, TransportType};
 use crate::runtime_status::{RuntimeServiceSnapshot, RuntimeSnapshot, ServerListenerState};
 
-const GREEN: &str = "32";
-const RED: &str = "31";
-const YELLOW: &str = "33";
-const DIM: &str = "2";
+use crate::output::Style::{self, Command, Error, Muted, Success, Warning};
 
 // Defaults from config.rs; non-default values are surfaced explicitly.
 const DEFAULT_HEARTBEAT_TIMEOUT: u64 = 40;
@@ -38,11 +35,15 @@ impl Node {
     }
 }
 
-fn colorize(text: &str, code: &str) -> String {
-    if atty::is(atty::Stream::Stdout) {
-        format!("\x1b[{}m{}\x1b[0m", code, text)
-    } else {
-        text.to_string()
+fn colorize(text: &str, style: Style) -> String {
+    style.paint(text).to_string()
+}
+
+fn process_style(state: &str) -> Style {
+    match state {
+        "Running" => Success,
+        "Stopped" | "Failed" => Error,
+        _ => Warning,
     }
 }
 
@@ -106,22 +107,29 @@ fn transport_detail(t: &crate::config::TransportConfig) -> Option<String> {
     }
 }
 
+fn forward_protocol(protocol: crate::config::ServiceType) -> &'static str {
+    match protocol {
+        crate::config::ServiceType::Tcp => "tcp",
+        crate::config::ServiceType::Udp => "udp",
+    }
+}
+
 fn status_badge(ok: bool) -> String {
     let text = if ok { "status: ok" } else { "status: error" };
-    colorize(text, if ok { GREEN } else { RED })
+    colorize(text, if ok { Success } else { Error })
 }
 
 /// A real runtime state that is neither healthy nor an error: transitional
 /// states (connecting, retrying, pending) and idle ones (waiting, stopped)
 /// are yellow/dim, never the red "error" reserved for actual failures.
-fn state_badge(text: &str, code: &str) -> String {
+fn state_badge(text: &str, code: Style) -> String {
     colorize(&format!("status: {text}"), code)
 }
 
 /// No runtime endpoint (Linux, old binary, stopped service): the state is
 /// unknown, not an error.
 fn status_unknown() -> String {
-    colorize("status: unknown", YELLOW)
+    colorize("status: unknown", Warning)
 }
 
 fn client_service_detail(runtime: Option<&RuntimeSnapshot>, name: &str) -> String {
@@ -136,15 +144,15 @@ fn client_service_detail(runtime: Option<&RuntimeSnapshot>, name: &str) -> Strin
         Some(RuntimeServiceSnapshot::Client {
             state: crate::runtime_status::ClientControlState::Connecting,
             ..
-        }) => state_badge("connecting", YELLOW),
+        }) => state_badge("connecting", Warning),
         Some(RuntimeServiceSnapshot::Client {
             state: crate::runtime_status::ClientControlState::Retrying,
             ..
-        }) => state_badge("retrying", YELLOW),
+        }) => state_badge("retrying", Warning),
         Some(RuntimeServiceSnapshot::Client {
             state: crate::runtime_status::ClientControlState::Stopped,
             ..
-        }) => state_badge("stopped", DIM),
+        }) => state_badge("stopped", Muted),
         // Configured but absent from the runtime snapshot (hot-reload window),
         // or a runtime entry of the other role: transitional, not an error.
         None | Some(RuntimeServiceSnapshot::Server { .. }) => status_unknown(),
@@ -172,11 +180,11 @@ fn server_service_detail(runtime: Option<&RuntimeSnapshot>, name: &str) -> Strin
         Some(RuntimeServiceSnapshot::Server {
             state: crate::runtime_status::ServerControlState::Waiting,
             ..
-        }) => state_badge("waiting", YELLOW),
+        }) => state_badge("waiting", Warning),
         Some(RuntimeServiceSnapshot::Server {
             state: crate::runtime_status::ServerControlState::Stopped,
             ..
-        }) => state_badge("stopped", DIM),
+        }) => state_badge("stopped", Muted),
         None | Some(RuntimeServiceSnapshot::Client { .. }) => status_unknown(),
     };
     format!(" [{}]", badge)
@@ -217,8 +225,8 @@ fn client_remote_detail(runtime: Option<&RuntimeSnapshot>) -> String {
         });
     match connected {
         Some(address) => format!(" [{}] [resolved: {}]", status_badge(true), address),
-        None if connecting => format!(" [{}]", state_badge("connecting", YELLOW)),
-        None if stopped => format!(" [{}]", state_badge("stopped", DIM)),
+        None if connecting => format!(" [{}]", state_badge("connecting", Warning)),
+        None if stopped => format!(" [{}]", state_badge("stopped", Muted)),
         // A client with no services configured is idle, not broken.
         None => format!(" [{}]", status_unknown()),
     }
@@ -230,16 +238,16 @@ fn server_bind_detail(runtime: Option<&RuntimeSnapshot>) -> String {
     };
     let badge = match snapshot.server_listener.as_ref().map(|l| &l.state) {
         Some(ServerListenerState::Listening) => status_badge(true),
-        Some(ServerListenerState::Pending) => state_badge("pending", YELLOW),
+        Some(ServerListenerState::Pending) => state_badge("pending", Warning),
         Some(ServerListenerState::Error) => status_badge(false),
-        Some(ServerListenerState::Stopped) => state_badge("stopped", DIM),
+        Some(ServerListenerState::Stopped) => state_badge("stopped", Muted),
         None => status_unknown(),
     };
     format!(" [{}]", badge)
 }
 
 fn client_node(c: &ClientConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
-    let mut node = Node::new(colorize("[client]", GREEN));
+    let mut node = Node::new(colorize("[client]", Command));
     node.leaf(format!(
         "remote_addr = {}{}",
         c.remote_addr,
@@ -248,7 +256,7 @@ fn client_node(c: &ClientConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
     let transport = format!("transport   = {}", transport_label(&c.transport));
     node.leaf(transport);
     if let Some(detail) = transport_detail(&c.transport) {
-        node.leaf(format!("transport detail = {}", colorize(&detail, DIM)));
+        node.leaf(format!("transport detail = {}", colorize(&detail, Muted)));
     }
     if c.prefer_ipv6 == Some(true) {
         node.leaf("prefer_ipv6 = true".to_owned());
@@ -263,16 +271,18 @@ fn client_node(c: &ClientConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
         node.leaf(format!("default_token = {}", mask()));
     }
 
-    let mut services = Node::new(format!("services ({})", c.services.len()));
+    let mut services = Node::new(format!("Forwards → local targets ({})", c.services.len()));
     // Config services live in a HashMap with random iteration order; sort by
     // name so the tree and the JSON are identical on every invocation.
     let mut entries: Vec<_> = c.services.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, s) in entries {
-        let mut label = format!("{} → {}", name, s.local_addr);
-        if s.service_type == crate::config::ServiceType::Udp {
-            label.push_str(" [udp]");
-        }
+        let mut label = format!(
+            "{} → {} [{}]",
+            name,
+            s.local_addr,
+            forward_protocol(s.service_type)
+        );
         if s.token.is_some() {
             label.push_str(&format!(" [token {}]", mask()));
         }
@@ -284,7 +294,7 @@ fn client_node(c: &ClientConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
 }
 
 fn server_node(s: &ServerConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
-    let mut node = Node::new(colorize("[server]", GREEN));
+    let mut node = Node::new(colorize("[server]", Command));
     node.leaf(format!(
         "bind_addr   = {}{}",
         s.bind_addr,
@@ -293,7 +303,7 @@ fn server_node(s: &ServerConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
     let transport = format!("transport   = {}", transport_label(&s.transport));
     node.leaf(transport);
     if let Some(detail) = transport_detail(&s.transport) {
-        node.leaf(format!("transport detail = {}", colorize(&detail, DIM)));
+        node.leaf(format!("transport detail = {}", colorize(&detail, Muted)));
     }
     if s.heartbeat_interval != DEFAULT_HEARTBEAT_INTERVAL {
         node.leaf(format!("heartbeat_interval = {}", s.heartbeat_interval));
@@ -302,14 +312,19 @@ fn server_node(s: &ServerConfig, runtime: Option<&RuntimeSnapshot>) -> Node {
         node.leaf(format!("default_token = {}", mask()));
     }
 
-    let mut services = Node::new(format!("services ({})", s.services.len()));
+    let mut services = Node::new(format!(
+        "Forwards → listening addresses ({})",
+        s.services.len()
+    ));
     let mut entries: Vec<_> = s.services.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, svc) in entries {
-        let mut label = format!("{} → {}", name, svc.bind_addr);
-        if svc.service_type == crate::config::ServiceType::Udp {
-            label.push_str(" [udp]");
-        }
+        let mut label = format!(
+            "{} → {} [{}]",
+            name,
+            svc.bind_addr,
+            forward_protocol(svc.service_type)
+        );
         if svc.token.is_some() {
             label.push_str(&format!(" [token {}]", mask()));
         }
@@ -346,25 +361,22 @@ fn runtime_status_for(config_path: &Path) -> (Value, Option<RuntimeSnapshot>, Op
     }
 }
 
-fn print_runtime_human(runtime: Option<&RuntimeSnapshot>, unavailable: Option<&str>) {
+fn print_runtime_human(runtime: Option<&RuntimeSnapshot>) {
     match runtime {
-        Some(snapshot) => println!(
-            "Runtime: {} (pid {}, snapshot {})",
+        Some(snapshot) => ui_println!(
+            Muted,
+            "Runtime: {} (pid {})",
             match snapshot.role {
                 crate::runtime_status::RuntimeRole::Client => "client",
                 crate::runtime_status::RuntimeRole::Server => "server",
             },
-            snapshot.process_id,
-            snapshot.captured_at_unix_ms
+            snapshot.process_id
         ),
         None => println!(
-            "Runtime: {}",
+            "{}",
             colorize(
-                &format!(
-                    "unavailable — {}",
-                    unavailable.unwrap_or("local endpoint did not return a snapshot")
-                ),
-                YELLOW
+                "Runtime: unavailable. Showing static config only; see --json for the reason.",
+                Warning
             )
         ),
     }
@@ -395,7 +407,7 @@ fn client_json(c: &ClientConfig) -> Value {
                 name.clone(),
                 json!({
                     "local_addr": s.local_addr,
-                    "type": format!("{:?}", s.service_type).to_lowercase(),
+                    "type": forward_protocol(s.service_type),
                     "token_set": s.token.is_some(),
                 }),
             )
@@ -419,7 +431,7 @@ fn server_json(s: &ServerConfig) -> Value {
                 name.clone(),
                 json!({
                     "bind_addr": svc.bind_addr,
-                    "type": format!("{:?}", svc.service_type).to_lowercase(),
+                    "type": forward_protocol(svc.service_type),
                     "token_set": svc.token.is_some(),
                 }),
             )
@@ -433,16 +445,21 @@ fn server_json(s: &ServerConfig) -> Value {
     })
 }
 
-/// SCM name for a named service role, mirrored from the platform module.
-#[cfg(windows)]
-fn scm_service_name(role: &str, name: &str) -> String {
-    format!("rathole-x-{}-{}", role, name)
-}
-
-/// Query one installed service's SCM state.
-#[cfg(windows)]
-fn query_named_service(role: &str, name: &str) -> Option<(String, Option<u32>)> {
-    query_windows_service(&scm_service_name(role, name))
+/// Query state independently of configuration readability and runtime IPC.
+fn service_state_for(service: &crate::platform::InstalledService) -> Option<(String, Option<u32>)> {
+    #[cfg(windows)]
+    {
+        query_windows_service(&crate::platform::scm_name(service.role, &service.name))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::query_service_state(service.role.key(), &service.name)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = service;
+        None
+    }
 }
 
 /// Render the full status for one service config.
@@ -454,9 +471,10 @@ fn render_one(
     args: &StatusArgs,
     name: &str,
     config_path: &std::path::Path,
-    service: &Option<(String, Option<u32>)>,
+    registered: Option<&crate::platform::InstalledService>,
     state_known: bool,
 ) -> Result<Value> {
+    let service = registered.and_then(service_state_for);
     let read_result = std::fs::read_to_string(config_path);
     let content = read_result.as_ref().ok();
     let parsed: Option<Config> = content.and_then(|c| toml::from_str(c).ok());
@@ -470,7 +488,9 @@ fn render_one(
     let result = json!({
         "service": {
             "name": name,
-            "state": service.as_ref().map(|s| s.0.clone()),
+            "installed": state_known.then_some(registered.is_some()),
+            "role": registered.map(|s| s.role.key()),
+            "state": service.as_ref().map(|s| s.0.as_str()),
             "pid": service.as_ref().and_then(|s| s.1),
         },
         "config": {
@@ -498,39 +518,48 @@ fn render_one(
 
     println!(
         "{}",
-        colorize(&format!("rathole-x status: {}", name), GREEN)
+        Command.paint(format_args!("rathole-x status · {}", name))
     );
     println!();
-    match service {
+    match &service {
         Some((state, pid)) => {
-            let colored = match state.as_str() {
-                "Running" => colorize(state, GREEN),
-                "Stopped" => colorize(state, RED),
-                _ => colorize(state, YELLOW),
-            };
+            let colored = process_style(state).paint(state);
             match pid {
                 Some(pid) => println!("Service: {} — {} (pid {})", name, colored, pid),
                 None => println!("Service: {} — {}", name, colored),
             }
         }
-        None if !state_known => println!(
-            "Service: {} — {}",
-            name,
-            colorize("unknown (config outside the service directory)", YELLOW)
+        None if !state_known => ui_println!(
+            Muted,
+            "Using a standalone file (-c); system service state not queried."
         ),
-        None => println!("Service: {} — {}", name, colorize("not installed", YELLOW)),
+        None => {
+            let label = if registered.is_some() {
+                "installed; process state unavailable"
+            } else if read_result.is_ok() {
+                "not installed; config only"
+            } else {
+                "not installed"
+            };
+            println!("Service: {} — {}", name, colorize(label, Warning));
+        }
     }
-    println!("Config:  {}", config_path.display());
-    println!(
-        "Auth:    version stamp: {} | writable by you: {}",
-        if auth_file_exists { "yes" } else { "none" },
-        if auth_allows_user { "yes" } else { "no (UAC)" }
+    ui_println!(Muted, "Config: {}", config_path.display());
+    ui_println!(
+        Muted,
+        "Config access: {} | Version stamp: {}",
+        if auth_allows_user {
+            "writable"
+        } else {
+            "additional permissions required to write"
+        },
+        if auth_file_exists { "present" } else { "none" }
     );
-    print_runtime_human(runtime_snapshot.as_ref(), runtime_unavailable.as_deref());
+    print_runtime_human(runtime_snapshot.as_ref());
     println!();
     match &parsed {
         Some(config) => {
-            let mut root = Node::new(colorize("config", GREEN));
+            let mut root = Node::new(colorize("config", Command));
             if let Some(c) = &config.client {
                 root.children
                     .push(client_node(c, runtime_snapshot.as_ref()));
@@ -542,112 +571,76 @@ fn render_one(
             let mut out = String::new();
             render_tree(&root, "", true, &mut out);
             print!("{}", out);
+            if args.config.is_some() || registered.is_none() {
+                ui_println!(
+                    Example,
+                    "\nAdd a forward: rathole-x guide add -c \"{}\"",
+                    config_path.display()
+                );
+            } else {
+                ui_println!(
+                    Example,
+                    "\nAdd a forward: rathole-x guide add --name {name}"
+                );
+            }
         }
         None => {
             let hint = match config_access {
-                "missing" => "config file missing — run `rathole-x service install server|client --yes`",
-                "denied" => "config permission denied — static config tree hidden; service and runtime state above remain readable",
-                _ => "invalid configuration — run `rathole-x config set` or fix the file",
+                "missing" => "Config file missing. Check the name with rathole-x status or specify a file with -c.",
+                "denied" => "Config access denied. Service and runtime information is shown above.",
+                _ => "Invalid config. See rathole-x config set --help for settings.",
             };
-            println!("{}", colorize(hint, YELLOW));
+            println!("{}", colorize(hint, Warning));
         }
     }
     Ok(result)
 }
 
-/// SCM state of the named service. The running runtime snapshot is the
-/// preferred role source because the installed config may be unreadable to a
-/// normal user by ACL; the readable config is the fallback.
-fn service_state_for(name: &str, config_path: &Path) -> Option<(String, Option<u32>)> {
-    #[cfg(windows)]
-    {
-        let runtime_role =
-            crate::platform::query_runtime_status(config_path)
-                .ok()
-                .map(|snapshot| match snapshot.role {
-                    crate::runtime_status::RuntimeRole::Client => {
-                        crate::config_edit::ServiceRole::Client
-                    }
-                    crate::runtime_status::RuntimeRole::Server => {
-                        crate::config_edit::ServiceRole::Server
-                    }
-                });
-        let role = runtime_role.or_else(|| {
-            std::fs::read_to_string(config_path)
-                .ok()
-                .and_then(|c| toml::from_str::<Config>(&c).ok())
-                .map(|c| {
-                    if c.client.is_some() {
-                        crate::config_edit::ServiceRole::Client
-                    } else {
-                        crate::config_edit::ServiceRole::Server
-                    }
-                })
-        })?;
-        query_named_service(role.key(), name)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let role = std::fs::read_to_string(config_path)
-            .ok()
-            .and_then(|c| toml::from_str::<Config>(&c).ok())
-            .map(|c| {
-                if c.client.is_some() {
-                    crate::config_edit::ServiceRole::Client
-                } else {
-                    crate::config_edit::ServiceRole::Server
-                }
-            })?;
-        crate::platform::query_service_state(role.key(), name)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (name, config_path);
-        None
-    }
-}
-
 pub fn run_status(args: &StatusArgs) -> Result<Value> {
-    if let Some(name) = &args.name {
+    let services = crate::config_edit::list_installed_services()?;
+    let dir = crate::config_edit::config_dir();
+    if let Some(name) = args.service.as_deref().or(args.name.as_deref()) {
         crate::config_edit::validate_service_name(name)?;
-        let config_path = match &args.config {
-            Some(p) => p.clone(),
-            None => crate::config_edit::config_dir().join(format!("{}.toml", name)),
-        };
-        let service = service_state_for(name, &config_path);
-        return render_one(args, name, &config_path, &service, true);
+        let registered = services
+            .iter()
+            .find(|s| crate::platform::same_name(&s.name, name));
+        let default_path = dir.join(format!("{name}.toml"));
+        let path = args
+            .config
+            .as_deref()
+            .or_else(|| registered.map(|s| s.config.as_path()))
+            .unwrap_or(&default_path);
+        return render_one(args, name, path, registered, true);
     }
     if let Some(config_path) = &args.config {
-        let name = config_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("config")
-            .to_owned();
-        let state_known = config_path.parent() == Some(crate::config_edit::config_dir().as_path());
-        let service = if state_known {
-            service_state_for(&name, config_path)
-        } else {
-            None
-        };
-        return render_one(args, &name, config_path, &service, state_known);
+        let path = std::path::absolute(config_path)?;
+        let registered = services
+            .iter()
+            .find(|s| crate::platform::same_path(&s.config, &path));
+        let name = registered
+            .map(|s| s.name.as_str())
+            .or_else(|| config_path.file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("config");
+        let known = registered.is_some()
+            || path
+                .parent()
+                .is_some_and(|p| crate::platform::same_path(p, &dir));
+        return render_one(args, name, config_path, registered, known);
     }
-    let mut services = crate::config_edit::list_installed_services()?;
-    services.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let retained = crate::config_edit::uninstalled_configs(&dir, &services)?;
     let arr: Vec<Value> = services
         .iter()
-        .map(|(name, role)| {
-            #[cfg(windows)]
-            let svc = query_named_service(role.key(), name);
-            #[cfg(target_os = "linux")]
-            let svc = crate::platform::query_service_state(role.key(), name);
-            #[cfg(not(any(windows, target_os = "linux")))]
-            let svc: Option<(String, Option<u32>)> = None;
-            let config_path = crate::config_edit::config_dir().join(format!("{}.toml", name));
-            let (runtime, runtime_snapshot, runtime_unavailable) = runtime_status_for(&config_path);
+        .map(|service| {
+            let svc = service_state_for(service);
+            let (runtime, runtime_snapshot, runtime_unavailable) =
+                runtime_status_for(&service.config);
             json!({
-                "name": name,
-                "role": role.key(),
-                "state": svc.as_ref().map(|s| s.0.clone()),
+                "name": service.name,
+                "role": service.role.key(),
+                "installed": true,
+                "config": { "path": service.config },
+                "state": svc.as_ref().map(|s| s.0.as_str()),
                 "pid": svc.as_ref().and_then(|s| s.1),
                 "runtime": runtime,
                 "runtime_availability": {
@@ -658,41 +651,96 @@ pub fn run_status(args: &StatusArgs) -> Result<Value> {
         })
         .collect();
     if !args.json {
-        println!("{}", colorize("rathole-x services", GREEN));
-        println!();
-        if arr.is_empty() {
-            println!(
-                "{}",
-                colorize(
-                    "no installed services — run `rathole-x service install server|client --yes`",
-                    YELLOW
-                )
+        ui_println!(Command, "Local services · Name / role / process / runtime");
+        if let Some(first) = services.first() {
+            let first = &first.name;
+            for (service, detail) in services.iter().zip(&arr) {
+                let state = detail["state"]
+                    .as_str()
+                    .unwrap_or("process state unavailable");
+                print!(
+                    "  {:16} {:8} {}",
+                    service.name,
+                    service.role.key(),
+                    process_style(state).paint(state)
+                );
+                if let Some(pid) = detail["pid"].as_u64() {
+                    print!(" (pid {pid})");
+                }
+                let runtime = &detail["runtime"];
+                match runtime["services"].as_object() {
+                    Some(entries) if entries.is_empty() => {
+                        ui_println!(Warning, " | no forwards")
+                    }
+                    Some(entries) => {
+                        let connected = entries
+                            .values()
+                            .filter(|s| s["state"] == "connected")
+                            .count();
+                        let tone = if connected == entries.len() {
+                            Success
+                        } else {
+                            Warning
+                        };
+                        println!(
+                            " | forwards connected: {}",
+                            tone.paint(format_args!("{connected}/{}", entries.len()))
+                        );
+                    }
+                    None => ui_println!(Warning, " | runtime unavailable"),
+                }
+            }
+            ui_println!(Example, "\nInspect service  rathole-x status {first}");
+            ui_println!(
+                Example,
+                "List forwards    rathole-x config list --name {first}"
+            );
+            ui_println!(
+                Example,
+                "Add forwards     rathole-x guide add --name {first}"
             );
         } else {
-            for ((name, role), detail) in services.iter().zip(&arr) {
-                #[cfg(windows)]
-                let svc = query_named_service(role.key(), name);
-                #[cfg(target_os = "linux")]
-                let svc = crate::platform::query_service_state(role.key(), name);
-                #[cfg(not(any(windows, target_os = "linux")))]
-                let svc: Option<(String, Option<u32>)> = None;
-                let state = match &svc {
-                    Some((s, Some(pid))) => format!("{} (pid {})", s, pid),
-                    Some((s, None)) => s.clone(),
-                    None => "not installed".to_owned(),
-                };
-                let runtime = detail["runtime"]
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map(|role| format!("runtime {}", role))
-                    .unwrap_or_else(|| "runtime unavailable".to_owned());
-                println!("{:12} {:8} {} | {}", name, role.key(), state, runtime);
+            ui_println!(Warning, "No installed services. Inspect a standalone file with rathole-x status -c home.toml.");
+            ui_println!(
+                Example,
+                "Run rathole-x guide install to set up the first forward."
+            );
+            ui_println!(
+                Command,
+                "To install a system service with flags, choose this host's role:"
+            );
+            ui_println!(
+                Example,
+                "  Public host   rathole-x service install server --name relay"
+            );
+            ui_println!(
+                Example,
+                "  Private host  rathole-x service install client --name home"
+            );
+        }
+        if !retained.is_empty() {
+            ui_println!(
+                Muted,
+                "\nConfig files without an installed service (not selected automatically):"
+            );
+            for (name, role) in &retained {
+                println!(
+                    "  {name}.toml  [{}]  rathole-x status -c \"{}\"",
+                    role.key(),
+                    dir.join(format!("{name}.toml")).display()
+                );
             }
-            println!();
-            println!("Run `rathole-x status --name <name>` for the full config tree.");
         }
     }
-    Ok(json!({"services": arr}))
+    let uninstalled: Vec<_> = retained
+        .iter()
+        .map(|(name, role)| {
+            json!({
+                "name": name, "role": role.key(), "path": dir.join(format!("{name}.toml"))
+            })
+        })
+        .collect();
+    Ok(json!({"services": arr, "uninstalled_configs": uninstalled}))
 }
 
 #[cfg(test)]
@@ -722,8 +770,8 @@ token = "abc"
         for json in [false, true] {
             let args = StatusArgs {
                 config: Some(path.clone()),
-                name: None,
                 json,
+                ..Default::default()
             };
             let result = run_status(&args).unwrap();
             if json {
@@ -733,14 +781,23 @@ token = "abc"
             }
         }
 
-        // `--name` combined with `-c` prefers the explicit file.
-        let args = StatusArgs {
-            config: Some(path.clone()),
-            name: Some("demo".to_owned()),
-            json: true,
-        };
-        let result = run_status(&args).unwrap();
-        assert!(result["runtime"].is_null());
+        // Both name spellings select the same service even when the file
+        // name differs. An explicit -c continues to win over the default path.
+        for positional in [true, false] {
+            let args = StatusArgs {
+                config: Some(path.clone()),
+                service: positional.then(|| "home".to_owned()),
+                name: (!positional).then(|| "home".to_owned()),
+                json: true,
+            };
+            let result = run_status(&args).unwrap();
+            assert_eq!(result["service"]["name"], "home");
+            assert_eq!(result["config"]["path"], path.to_string_lossy().as_ref());
+            assert_eq!(
+                result["client"]["services"]["svc"]["local_addr"],
+                "127.0.0.1:8080"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -753,8 +810,8 @@ token = "abc"
         let path = dir.join("missing.toml");
         let args = StatusArgs {
             config: Some(path),
-            name: None,
             json: true,
+            ..Default::default()
         };
         let result = run_status(&args).unwrap();
         assert_eq!(result["config"]["access"], "missing");
@@ -879,7 +936,10 @@ token = "a"
                 last_disconnected_or_error: None,
             },
         );
-        assert_eq!(server_service_detail(Some(&server), "demo"), " [status: waiting]");
+        assert_eq!(
+            server_service_detail(Some(&server), "demo"),
+            " [status: waiting]"
+        );
 
         let mut client = RuntimeSnapshot {
             schema_version: crate::runtime_status::RUNTIME_SCHEMA_VERSION,

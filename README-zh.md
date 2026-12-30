@@ -16,96 +16,134 @@ rathole，类似于 [frp](https://github.com/fatedier/frp) 和 [ngrok](https://g
 
 # rathole-x (fork)
 
-`rathole-x` 是 [rathole](https://github.com/rapiz1/rathole) 的增强分支，保持**线协议与上游 100% 兼容**——上游 rathole 的客户端与服务端均可与 `rathole-x` 互通——同时新增了子命令驱动的 CLI、免手写配置文件的流程，以及更深入的平台集成。二进制文件名为 `rathole-x`。
+[下载 Windows / Linux 版 rathole-x](https://github.com/rede97/rathole-x/releases/latest) · [从源码构建](docs/build-guide.md) · [English](README.md#rathole-x-fork)
 
-## 适用场景
+`rathole-x` 与[上游 rathole](https://github.com/rapiz1/rathole) 的线协议兼容，增加了系统服务、交互式配置和实时状态查询。下面的命令使用 **`rathole-x`**，不是上游的 `rathole`，无需手写 TOML。
 
-`rathole-x` 面向自托管、单人运维的环境，核心目标是让中继的安装与日常运行安全、省心：
+## 架构：从外网访问家里的 SSH
 
-- **个人 x64 主机与家庭服务器** — 把 NAT 后的 SSH、NAS、家庭实验室服务暴露到公网；一次安装为开机自启的 systemd/OpenRC 服务。
-- **公网服务器（VPS）** — 中继侧，同一条命令完成服务化部署。
-- **树莓派等 ARM 开发板** — Debian/Raspberry Pi OS（32 位 armv7 与 64 位）与 Alpine 均可使用静态 musl 二进制（零系统依赖）；容器优先的环境提供 Docker 镜像。
-- **个人 Windows 电脑** — 通过 UAC 引导的流程安装为真正的 SCM 服务，而不是计划任务权宜之计。
+假设家里的电脑位于 NAT 后面，本机已能通过 `127.0.0.1:22` 访问 SSH。现在希望通过公网 VPS 的 `relay.example.com:2222` 连回家里。请把 `relay.example.com` 换成 VPS 的实际域名或 IP。
 
-所有场景共用同一套安全可靠的安装配置工具：`service install` 注册最小权限系统服务，`config add|set|remove` 免手写 TOML 管理配置，`status` 免提权查看运行时状态，热重载就地应用变更。
-
-## Design philosophy
-
-- **单一二进制、子命令驱动的 CLI。** 对人友好：交互式提示 + 自动生成的 token 与 noise 密钥。对脚本/Agent 友好：所有操作都有对应 flag，支持 `--json` 输出与 `--yes` 非交互模式。
-- **免手写配置文件。** `service install <server|client>` 部署系统服务并创建角色专属的骨架配置；`config add`/`config set` 管理全部内容；热重载无需重启即可应用变更。
-- **一个进程一个角色。** 每个前台或已安装进程只运行 server 或 client 之一，并使用角色专属配置；同一主机需要两种角色时配置并运行两个独立进程。
-- **与上游兼容的线协议。** `rathole-x` 使用与上游 rathole 相同的线协议，因此二者可互通。
-- **平台集成。** Windows SCM 服务 + UAC 提权；Linux systemd 与 OpenRC 服务（见 [docs/linux-service.md](docs/linux-service.md)）。
-- **安全默认值。** token 为必填；配置编辑受实际文件权限约束——CLI 会探测当前用户是否可写该配置，仅当不可写时才提权（UAC）；服务二进制被复制到 `ProgramData`，非管理员无法替换。只读状态（SCM 状态、runtime 连接快照、已安装配置树）对本地用户可读、无需 UAC；`permission denied`、`missing`、`unavailable` 三类原因分别明确报告。
-
-## Agent 技能
-
-`rathole-x` 附带面向 AI 编码/自动化助手的技能文档，供其在用户机器上通过 CLI 代劳部署与配置。CLI 本身对 Agent 友好——每个操作都是子命令、`--json` 只输出一个机器可读封套、`--yes` 支持无人值守——技能文档覆盖完整流程：按宿主机架构下载并校验发布二进制、安装服务、通过 `config add|set|remove` 管理条目、并用 `status --json` 验证。
-
-- [rathole-x-config](skills/rathole-x-config/SKILL.md) — 通过 CLI 端到端配置与部署中继：服务安装、配置管理、传输协议选择、token 处理与故障排查。文件头部的 `description` front matter 可直接用作工具/Agent 定义。
-
-## New features over upstream
-
-- **子命令驱动的 CLI** — `run`（运行守护进程）、`config add|remove|list|set|import`（管理服务配置，或从旧配置文件迁移）、`status`（服务状态 + 配置树）、`genkey`（生成 noise 密钥对）、`service install|uninstall|start|stop|restart`（系统服务生命周期）、`upgrade`（更新已安装二进制）。各 flag 见 [CLI reference](#cli-reference)。
-- **单角色执行** — 同时含 `[server]` 与 `[client]` 的手写配置必须显式使用 `run --server` 或 `run --client`；常规部署使用两个独立配置的进程。
-- **自动生成 token 与 noise 密钥** — `config add`/`config set` 在省略时自动生成。
-- **原子写入热重载** — `config add`/`config set`/`config remove` 原子重写配置；运行中的服务无需重启即热重载。
-- **Windows 服务安装** — `service install server|client --name <n>` 注册命名的 AutoStart SCM 服务，运行身份是 `NT AUTHORITY\LocalService`，带**受限的每服务 SID**，绝不使用 LocalSystem。共享受保护二进制仅向已安装的 `NT SERVICE\rathole-x-<role>-<n>` SID 授予读/执行；每个服务有独立受保护的日志目录；已安装配置对本地用户只读，因此只读 `status` 无需 UAC，默认仅 Administrators 可编辑（`--allow-user-config` 显式授予 Users 写权限）。
-- **Linux systemd / OpenRC 服务安装** — 同一 `service install server|client --name <n>` 会在运行时检测 init 系统：systemd 写入开机启用的受限非 root unit；OpenRC（Alpine、Gentoo）生成以 `command_args_foreground` 让守护进程作为 `rathole-x` 运行的 openrc-run 脚本，root 仅保留 supervisor/pid/log 生命周期职责。低端口只通过 `CAP_NET_BIND_SERVICE` 支持。
-- **角色骨架自动创建** — `service install` 在缺失时创建角色专属的骨架配置。
-
-## Quick start (Windows)
-
-1. 从已提权的 shell 安装服务。安装前会弹出交互式确认（传入 `--yes` 可跳过；非交互或 `--json` 调用不传 `--yes` 时返回可操作错误并以非零退出）。若缺少配置文件则自动创建角色专属的骨架配置，二进制被复制到配置旁，并以 UAC 提权注册一个 Windows SCM 服务（AutoStart）：
-
-```bash
-# 服务端（公网 IP）
-./rathole-x service install server --yes --name relay
-
-# 客户端（NAT 之后）
-./rathole-x service install client --yes --name home-nas
+```mermaid
+flowchart LR
+    User["SSH 访问者"] -->|"TCP 2222"| Relay
+    subgraph Public["公网 VPS"]
+        Relay["relay · 服务端 server"]
+        RelayConfig["relay.toml"] -.->|"热重载"| Relay
+    end
+    subgraph Private["NAT 后的家庭电脑"]
+        Home["home · 客户端 client"]
+        HomeConfig["home.toml"] -.->|"热重载"| Home
+        Home -->|"127.0.0.1:22"| SSH["本机 SSH 服务"]
+    end
+    Home -.->|"主动连接控制端口 TCP 2333"| Relay
+    Relay <-->|"ssh 转发 · 隧道数据"| Home
 ```
 
-2. 添加服务。以下示例暴露 NAS 的 ssh 服务：同一条目名将 server 与 client 两侧配对，token 自动生成：
+家庭电脑主动连接 VPS，家里的路由器无需设置入站端口映射。VPS 防火墙的 **2333/TCP** 应允许客户端连接，**2222/TCP** 只向获准的 SSH 访问者开放。隧道 token **不能替代** SSH 登录认证。
 
-```bash
-# 服务端（公网 IP）：将 5202 端口暴露到互联网
-./rathole-x config add --name relay --server "name:my_nas_ssh;bind:0.0.0.0:5202"
+|要选择的内容|公网 VPS|家庭电脑|
+|---|---|---|
+|本机系统服务名（`--name`）|`relay`|`home`|
+|进程角色，每个进程只能选一个|`server`，等待客户端连接|`client`，主动连接公网机|
+|控制地址（`config set`）|`--bind-addr 0.0.0.0:2333`|`--remote-addr relay.example.com:2333`|
+|转发条目（`config add`）|`ssh` → `--bind-addr 0.0.0.0:2222`|`ssh` → `--local-addr 127.0.0.1:22`|
 
-# 客户端（NAT 之后）：先指向服务器（一次），再转发到 NAS 上 22 端口的 ssh 守护进程
-./rathole-x config set --name home-nas --client --remote-addr myserver.com:2333
-./rathole-x config add --name home-nas --client "name:my_nas_ssh;local:127.0.0.1:22"
+一个系统服务对应一份配置，可以包含多条转发。**两端的转发名、`--type`（`tcp` 或 `udp`）和 token 必须一致**，系统服务名可以不同。`--transport` 控制整条隧道的传输方式，不是单条转发的协议。
+
+## 快速上手（Windows）
+
+### 1. 选择图形安装包或终端向导
+
+**Windows 安装包：** 大部分电脑从 [Releases](https://github.com/rede97/rathole-x/releases/latest) 下载 `rathole-x-x86_64-pc-windows-msvc-setup.exe`。Windows on ARM 选 `aarch64`，32 位系统选 `i686`。双击并同意 UAC。安装和卸载窗口跟随 Windows 显示语言，中文系统显示中文，其余显示英文。每次安装一个自动启动的服务和第一条转发，不覆盖同名服务或配置。
+
+**便携 ZIP：** 完整解压后双击 `guide.cmd`，即可打开英文向导。操作结束后窗口会保留，方便复制生成的令牌或备份路径。也可在 `rathole-x.exe` 所在目录打开 PowerShell，运行 `.\rathole-x.exe guide` 选择操作，或用 `.\rathole-x.exe guide install` 直接安装。核对摘要并确认后才按需请求 UAC。Linux 使用 `sudo ./rathole-x guide install`。
+
+### 2. 两端各填写一个服务
+
+|填写项|公网机（VPS）|内网机（家庭电脑）|
+|---|---|---|
+|服务名 / 本机角色|`relay` / 服务端 Server|`home` / 客户端 Client|
+|隧道监听地址 / 服务端地址|`0.0.0.0:2333`|换成真实公网地址，如 `relay.example.com:2333`|
+|转发名 / 协议|`ssh` / TCP|`ssh` / TCP|
+|公网监听入口 / 本地目标|`0.0.0.0:2222`|`127.0.0.1:22`|
+|令牌 token|使用自动生成的令牌（终端留空即生成）。|安全地粘贴服务端的**同一个**令牌。|
+
+先配置公网机，关闭窗口前复制令牌。两端分别点一次「安装并启动」。防火墙允许客户端连接 TCP 2333，TCP 2222 只向获准访问的人开放。后续添加端口不需要重复安装服务。
+
+已有服务时，在 ZIP 解压目录或安装后的程序目录（通常为 `%ProgramData%\rathole-x`）执行：
+
+```powershell
+.\rathole-x.exe status
+.\rathole-x.exe guide add --name home
+.\rathole-x.exe guide status
 ```
 
-3. 查看服务状态与配置树：
+`guide add` 自动识别角色，按需补问控制地址。添加多条时，下一条转发名留空即可核对；只加一条可直接用 `guide add ssh --name home`。确认保存后热重载，取消则不改文件。`guide add -c home.toml` 只编辑独立文件，不安装服务。自动化脚本请用 `config add` 明确传参。
 
-```bash
-./rathole-x status
+粘贴令牌时会立即显示掩码点，按退格键可逐字删除。要删除转发，运行 `guide remove --name home` 或 `guide remove -c home.toml`，选择转发名，核对协议和地址后确认。只删除选中的转发，保留配置文件和系统服务。按 Esc 或选择 **No** 取消。
+
+默认仅在终端中着色。`--color always` 强制开启，`--color never` 关闭，`--json` 始终无颜色。运行 `.\rathole-x.exe --help` 查看示例，或用 `.\rathole-x.exe help guide` 查看交互入口。
+
+### 3. 分别验证两端
+
+```powershell
+# 公网机：先看服务和连接状态，再只看配置中的转发
+.\rathole-x.exe status relay
+.\rathole-x.exe config list --name relay
+
+# 家庭电脑
+.\rathole-x.exe status home
+
+# 在获准访问的机器上，用家庭电脑的 SSH 账号测试
+ssh -p 2222 username@relay.example.com
 ```
 
-4. 卸载服务。最后一个服务被移除时 `version.toml` 一并删除；除非传入 `--purge`，否则配置文件保留：
+`status home` 和 `status --name home` 等价。`status` 分开列出已注册的系统服务和未安装服务的配置文件。服务停止后仍属于已安装。`status -c home.toml` 按文件查看。这些查询都不需要管理员权限。
 
-```bash
-./rathole-x service uninstall --yes --name relay
-./rathole-x service uninstall --yes --name home-nas
+### 一个服务，一份同名配置
+
+`service install client --name my_thinkpad` 在 Windows 上使用 `%ProgramData%\rathole-x\my_thinkpad.toml`，在 Linux 上使用 `/etc/rathole-x/my_thinkpad.toml`。不再自动创建 `default.toml`。同一台机器上不同角色也不能共用服务名。`version.toml` 只是目录的版本标记，不是服务配置。
+
+- 安装必须指定 `--name`，也可以用 `-c C:\relays\my_thinkpad.toml` 从文件名推导服务名。两个参数同时给出时名称必须一致。请使用独立的服务目录。
+- 安装失败后重试，会复用已有的同名、同角色有效配置。成功卸载后，原文件会在备份后删除，重新安装将从新配置开始。
+- 旧的 `default.toml` 仍可以用 `status default` 查看。未安装的配置不会被自动选中、参与服务授权或成为 `--all` 的操作目标。需要单独修改时用 `-c` 指定文件。
+
+|看到什么|下一步检查什么|
+|---|---|
+|`Running` 但暂无转发条目|进程已启动；用 `guide add --name 服务名` 往对应服务里添加转发。|
+|服务端 `waiting`|检查客户端是否配置了同名转发、是否使用同一个 token。|
+|客户端 `retrying`|核对控制地址、2333 端口的防火墙规则、传输方式和凭据。|
+|已连接但 SSH 不通|检查家庭电脑本机的 SSH 服务，以及 VPS 对 2222 端口的访问限制。|
+|运行快照不可用|运行 `status home --json`，检查 `result.runtime_availability.reason` 和 `result.config.access`。|
+
+## 日常管理与卸载
+
+**用图形安装包安装的服务：** 打开「设置 → 应用 → 已安装的应用 → rathole-x (home) → 卸载」，也可在开始菜单启动「卸载 rathole-x (home)」。核对服务名并确认，保存窗口中显示的备份路径。其他服务不受影响。命令行安装的服务可用 `guide uninstall` 或下面的命令。
+
+以下命令**按需选择，不是安装步骤**。`config remove` 只删除一条转发；`service uninstall` 卸载整个系统服务。
+
+```powershell
+.\rathole-x.exe service restart --name home
+.\rathole-x.exe config remove ssh --name home
+.\rathole-x.exe service uninstall --name home
 ```
 
-> **Linux systemd / OpenRC**：同样的命令须以 `sudo` 运行（`sudo rathole-x service install server --yes --name relay`）。systemd 写入、启用并启动 `rathole-x-server-relay.service`；OpenRC（Alpine、Gentoo）写入 `/etc/init.d/rathole-x-server-relay`，并通过 `rc-update add default` 注册。两者都以专用、不可登录的 `rathole-x:rathole-x` 账号而不是 root 运行受保护的 root:root `0755` `/usr/local/lib/rathole-x/rathole-x`。低端口只通过 `CAP_NET_BIND_SERVICE` 支持；Linux 不做自提权，非 root 运行会报 `please run with sudo`。见 [docs/linux-service.md](docs/linux-service.md)。
+**卸载时固定先把配置备份到系统临时目录下的私有目录，显示备份路径，再卸载服务并删除原配置。** 备份失败则中止，不移除任何服务。`--all` 先备份所有已注册服务的配置，卸载后也会移除共享程序。清理旧版本留下的未注册配置时，可明确指定 `service uninstall --name 服务名` 或 `-c 文件路径`。
 
-## Service lifecycle
+- 临时目录可能被系统自动清理。备份包含真实 token 和密钥，请及时转存到安全位置。要恢复时，先安装同角色的服务，再用 `config import "备份文件路径" --name home` 导入支持的设置和转发条目。
+- 使用 `--json --yes` 时，单个服务读取 `result.backup_path`，批量卸载读取 `result.backups[].backup_path`。原配置已不存在时路径为 `null`，不阻止卸载。`--yes` 只跳过确认，不会跳过备份。
+- 升级时，先下载并核验新版本，再用**新版本的程序**执行 `.\rathole-x.exe upgrade`。它会停止已安装的服务、替换共享程序、重新启动服务，不会自动下载。
+- Windows 使用 SCM，以 `LocalService` 和受限服务 SID 运行。`%ProgramData%\rathole-x` 中的配置对本机用户可读，默认只有管理员能修改。`--allow-user-config` 允许普通用户修改配置，仅在可信主机上启用。
+- **Linux**：管理服务和修改受保护配置时改用 `sudo ./rathole-x`，查询可直接用 `./rathole-x status relay`。程序自动识别 systemd 或 OpenRC，将共享程序安装到 `/usr/local/lib/rathole-x`，以不可登录的 `rathole-x` 账号运行。托管配置在 `/etc/rathole-x`。详见 [Linux 服务设计](docs/linux-service.md)。
 
-- `rathole-x service start|stop|restart [--name N | --all]` — 驱动已安装服务的 SCM 状态（需要时 UAC 提权）。
-- `rathole-x upgrade --yes` — 原地更新已安装的二进制：停止所有服务、用当前运行的二进制替换共享二进制、再重新启动它们。
-- `rathole-x service uninstall --yes --all` — 移除所有已安装服务与共享二进制，但保留配置；加 `--purge` 才同时删除全部配置。
-- 常规的 `service uninstall --yes` 会保留可被用户删除的配置；而卸载一个已移除的服务会在**不提权**的情况下清理残留文件。
-
-## Config schema versioning
+## 配置版本兼容性
 
 `version.toml` 文件（由 `service install` 写入）记录了安装该服务的 rathole-x 构建的**大版本号**。`config add`/`config set`/`config remove` 会拒绝操作其大版本戳与当前 CLI 不一致的配置：
 
 ```text
 This config is managed by rathole-x v0 but this CLI is v1.
-Reinstall the service to upgrade: `rathole-x service uninstall --yes` then `rathole-x service install <server|client> --yes`.
+Reinstall the service to upgrade: `rathole-x service uninstall --name <NAME> --yes` then `rathole-x service install <server|client> --name <NAME> --yes`.
 ```
 
 只读命令（`status`、`config list`、`run`）以及 `install`/`uninstall` 不被版本戳拦截。没有版本戳的配置（用户自行管理的文件）无限制。
@@ -122,7 +160,7 @@ docker run -d --name rathole-x -v rathole-x-conf:/etc/rathole-x --restart unless
 # 容器先空配置启动并休眠等待。以下命令原子创建挂载配置，不需要
 # 手写 TOML 或 init 系统：
 docker exec rathole-x rathole-x config set -c /etc/rathole-x/rathole-x.toml --client --remote-addr myserver.com:2333
-docker exec rathole-x rathole-x config add -c /etc/rathole-x/rathole-x.toml myssh --local-addr 172.17.0.1:22
+docker exec rathole-x rathole-x config add -c /etc/rathole-x/rathole-x.toml myssh --local-addr 172.17.0.1:22 --token "$RATHOLE_TOKEN"
 ```
 
 现成的 [docker-compose.yml](examples/docker/docker-compose.yml) 在 `examples/docker/`。client 模式通常需要 `network_mode: host`（或把 `local` 指向容器可达地址，如 docker 网关 `172.17.0.1`）；server 模式直接发布端口即可。
@@ -133,77 +171,37 @@ Windows 上，`status` 还会查询由规范化配置路径派生、受 ACL 保�
 
 进程已停止、仍是旧二进制、使用另一份配置或端点尚未就绪时，`runtime: null` 属于正常结果；`runtime_availability.reason` 给出原因而不会使静态状态查询失败。
 
-## CLI quick start (rathole-x)
+## 命令速查
 
-`rathole-x` 二进制完全基于子命令；裸运行会打印帮助。用 `run -c` 启动守护进程（上游 `./rathole config.toml` 的位置参数形式在本分支不受支持）。
+两端已有服务、尚未添加 SSH 转发时，也可以直接指定参数。客户端示例从受保护的环境变量读取服务端令牌。其他进程可能看到命令行参数，手动操作优先用 `guide add ssh --name home` 隐藏输入。
 
-```bash
-#（client 添加前需先设置控制通道服务器：
-#  `config set --client --remote-addr myserver.com:2333`）
-./rathole-x config add --client "name:my_nas_ssh;local:127.0.0.1:22"
+```powershell
+# 公网机：--yes 在未传 token 时自动生成
+.\rathole-x.exe config add ssh --name relay --bind-addr 0.0.0.0:2222 --type tcp --yes
 
-# 无需编辑文件即可调整 [client]/[server] 全局字段与传输协议
-./rathole-x config set --server --bind-addr 0.0.0.0:2333 --noise            # 生成 noise 密钥对
-./rathole-x config set --client --remote-addr myserver.com:2333 --noise-key <SERVER_PUBLIC_KEY>
-./rathole-x config set --server --transport tls --pkcs12 identity.pfx --pkcs12-password 1234
-./rathole-x config set --client --default-token shared --heartbeat-timeout 60
-
-# 以树形结构显示服务状态与配置（--json 供脚本使用）
-./rathole-x status
-./rathole-x status --json
-
-# 查看并编辑其维护的配置
-./rathole-x config list -c config.toml
-./rathole-x config remove my_nas_ssh -c config.toml
-
-# 迁移上游 rathole / 旧 rathole-x 配置文件：受支持的字段与服务会被复制
-# 进来；已存在的条目不会被覆盖；未知键会在 ignored 中列出。
-./rathole-x config import old.toml --name home-nas
-
-# 当缺少 flag 且存在 TTY 时使用交互式提示；
-# 脚本可传入所有 flag 并通过 --json 读取机器可读输出。
-./rathole-x config add --client "name:my_nas_ssh;local:127.0.0.1:22" --json
-
-# 批量添加多个服务（一次写入；控制通道服务器是全局单值，
-# 先用 `config set --client --remote-addr` 设置一次）
-./rathole-x config add --client "name:nas;local:127.0.0.1:22" \
-  --client "name:db;local:127.0.0.1:5432"
-
-# 生成 noise 密钥对（替代已移除的 --genkey flag）
-./rathole-x genkey
-
-# 每个 run 进程只运行一个角色；双段手写配置必须显式选择角色。
-./rathole-x run --server -c server.toml
-# 安装命名服务：每个服务恰好一个角色，每个服务一个配置文件。
-# 自动创建角色专属的骨架配置。
-./rathole-x service install server --yes --name relay
-./rathole-x service install client --yes --name home-nas
-
-# 授予普通用户对配置的写权限：CLI 在运行时探测权限并跳过 UAC。
-# 不存储任何策略文件。
-./rathole-x service install server --yes --name relay --allow-user-config
-
-# 卸载：最后一个服务被移除时 version.toml 一并删除；除非给出 --purge，
-# 否则配置文件保留。
-./rathole-x service uninstall --yes --name relay
-./rathole-x service uninstall --yes --purge --name home-nas
+# 家庭电脑：控制地址只需为这份配置设置一次
+.\rathole-x.exe config set --name home --remote-addr relay.example.com:2333
+.\rathole-x.exe config add ssh --name home --local-addr 127.0.0.1:22 --type tcp --token "$env:RATHOLE_TOKEN"
 ```
 
-## CLI reference
+|想做什么|接在 `rathole-x` 后面的命令|
+|---|---|
+|列出服务 / 看一个服务|`status` / `status home`|
+|查看、添加、删除转发|`config list --name home` · `guide add --name home` · `guide remove --name home`|
+|调整连接参数|`config set --name home --retry-interval 5` · `config set --help`|
+|导入旧客户端配置|`config import old-client.toml --name home`（更新受支持的全局设置，跳过已有同名转发）|
+|不安装服务，前台运行|先 `guide add -c home.toml`，再 `run -c home.toml`；双角色文件必须选 `--server` 或 `--client`|
+|批量添加或使用 UDP|`help config add`（同一角色可重复传 `--server SPEC` 或 `--client SPEC`）|
+|使用 Noise 加密|`config set --name relay --noise` 生成新密钥；客户端用 `config set --name home --noise-key 公钥`。`genkey` 只打印密钥，不写配置。|
+|控制系统服务|`service start --name home` · `service stop --name home` · `service restart --name home`|
 
-`config add|remove|list|set`、`status`、服务生命周期命令和 `upgrade` 都支持 `--json`。JSON 的 stdout 严格只有一个封套：`{ "ok": true, "result": ... }` 或 `{ "ok": false, "error": { "message": ... } }`；进度与诊断不写入 stdout。`config remove`、service install/uninstall 和 upgrade 需要确认；JSON 或无人值守时必须传 `--yes`，否则返回可执行的错误。
+### 脚本与 Agent
 
-- `run [-c CONFIG] [--server|--client]` — 只运行一个守护角色；双段配置必须显式给出 `--server` 或 `--client`。
-- `config add [<NAME>] [--client SPEC]... [--server SPEC]... [--bind-addr A] [--local-addr A] [--token T] [--noise] [--noise-key K] [--type tcp|udp] [-c] [--name N] [--json] [--yes]` — 一等、可重复的转发服务创建命令。client SPEC 使用 `name`、`local`、`token`、`type`；每个 client 配置先用一次 `config set --client --remote-addr A` 设置全局控制通道地址。
-- `config remove <NAME> [-c | --name N] [--json] [--yes]` — 确认后移除服务。
-- `config list [-c] [--name N] [--json]` — 列出服务。
-- `config set <--client|--server> [global fields] [-c] [--name N] [--json]` — 设置全局字段：`--remote-addr`、`--bind-addr`、`--default-token`、`--prefer-ipv6`、`--heartbeat-timeout`、`--retry-interval`、`--heartbeat-interval`、`--transport tcp|tls|noise|websocket`、`--noise`、`--noise-key`、`--trusted-root`、`--hostname`、`--pkcs12`、`--pkcs12-password`、`--ws-tls`、`--nodelay`、`--keepalive-secs`、`--keepalive-interval`、`--proxy`。
-- `status [-c] [--name N] [--json]` — 打印服务状态与配置树；无参数列出全部服务，`--name N` 查看单服务，`--json` 供脚本使用。
-- `genkey [--curve x25519|x448]` — 生成 noise 密钥对。
-- `service install <server|client> --yes [-c] [--name N] [--allow-user-config]` — 安装系统服务（二选一角色）：缺失时创建角色骨架配置、将二进制复制到配置旁、写入 `uninstall-<N>.bat`，并以 UAC 注册 Windows SCM 服务（AutoStart）。`--name` 缺省为 "default"。交互式确认后运行；`--yes` 跳过确认（非交互 shell 必传）。
-- `service uninstall --yes [--name N] [-c] [--purge] [--all]` — 卸载命名服务；`--all` 移除所有已安装服务与共享二进制但保留配置，`--all --purge` 同时删除全部配置；最后一个服务被移除时 `version.toml` 一并删除。
-- `service start|stop|restart [--name N | --all]` — 驱动已安装服务的 SCM 状态（需要时 UAC 提权）。
-- `upgrade --yes` — 原地更新已安装的二进制：停止所有服务、用当前运行的二进制替换共享二进制、再重新启动它们。
+`--help` 里有可复制的部署提示词，`status --help` 里有只读排障提示词。自动化流程见 [Agent 技能](skills/rathole-x-config/SKILL.md)。
+
+- `status`、`config` 各操作、公开的 `service` 操作和 `upgrade` 支持 `--json`。标准输出只有一个对象：`{"ok":true,"result":...}` 或 `{"ok":false,"error":{"message":...}}`。总览中 `result.services` 是已注册服务，`result.uninstalled_configs` 是未安装服务的配置；`status home --json` 的详情读 `result.service.installed`、`result.config` 和 `result.runtime`。
+- 无人值守或使用 JSON 时，`service install`、`service uninstall`、`config remove` 和 `upgrade` 必须明确传入 `--yes`。`config add` 不进入向导。单条转发省略令牌时，`--yes` 或 `--json` 会生成一个，请将同一令牌安全地交给对端。`config set` 不接受 `--yes`。
+- 配置命令的 JSON 可能包含**明文 token 和私钥**。排障优先用 `status`，分享输出前先脱敏。
 
 ---
 

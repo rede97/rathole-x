@@ -1,0 +1,73 @@
+name: Windows installer
+
+on:
+  workflow_call:
+    inputs:
+      reuse_release:
+        type: boolean
+        default: false
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packaging/windows/**'
+      - '.github/workflows/installer.yml'
+      - '.github/workflows/release.yml'
+      - 'src/cli.rs'
+      - 'src/lib.rs'
+      - 'src/config_edit.rs'
+      - 'src/config_edit/setup.rs'
+      - 'src/platform/windows.rs'
+      - 'src/status.rs'
+      - 'src/uninstall.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Setup ${{ matrix.target }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.reuse_release && '["i686-pc-windows-msvc","x86_64-pc-windows-msvc","aarch64-pc-windows-msvc"]' || '["x86_64-pc-windows-msvc"]') }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: inputs.reuse_release
+        with:
+          name: windows-${{ matrix.target }}
+      - name: Reuse the tested release binary
+        if: inputs.reuse_release
+        run: Expand-Archive 'rathole-x-${{ matrix.target }}.zip' -DestinationPath target/release
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.reuse_release }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.reuse_release }}
+      - name: Build standalone x64 installer payload
+        if: ${{ !inputs.reuse_release }}
+        run: cargo build --locked --release --bin rathole-x
+      - name: Package and verify portable CLI and guide
+        if: ${{ !inputs.reuse_release }}
+        run: ./packaging/windows/Portable.ps1 -CliPath target/release/rathole-x.exe -OutputPath rathole-x-${{ matrix.target }}.zip
+      - name: Package setup and embedded uninstaller
+        run: ./packaging/windows/Build.ps1 -CliPath target/release/rathole-x.exe -OutputPath rathole-x-${{ matrix.target }}-setup.exe
+      - name: Check packaged payload and localized forms
+        run: ./packaging/windows/Smoke.ps1 -SetupPath rathole-x-${{ matrix.target }}-setup.exe -CliPath target/release/rathole-x.exe
+      - name: Install two services, verify forwarding and uninstall independently
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: ./packaging/windows/Smoke.ps1 -SetupPath rathole-x-${{ matrix.target }}-setup.exe -CliPath target/release/rathole-x.exe -VerifyServices
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.reuse_release }}
+        with:
+          name: windows-${{ matrix.target }}
+          path: rathole-x-${{ matrix.target }}.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup-${{ matrix.target }}
+          path: rathole-x-${{ matrix.target }}-setup.exe
+          if-no-files-found: error

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use tokio::sync::broadcast;
 
-use crate::cli::{InstallArgs, UninstallArgs};
+use crate::cli::InstallArgs;
 use crate::config_edit::ServiceRole;
 use crate::runtime_status::{RuntimeRegistry, RuntimeSnapshot};
 
@@ -19,15 +19,25 @@ pub fn elevate_for_config_if_needed(_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+fn print_unsupported() {
+    if !crate::is_json_mode() {
+        ui_println!(
+            Warning,
+            "service management is not supported on this platform"
+        );
+    }
+}
+
 pub fn install_service(
     _args: &InstallArgs,
     role: ServiceRole,
     name: &str,
     config_path: &Path,
 ) -> Result<()> {
+    print_unsupported();
     if !crate::is_json_mode() {
-        println!("service management is not supported on this platform");
-        println!(
+        ui_println!(
+            Muted,
             "Would install {} service '{}' (config: {})",
             role.key(),
             name,
@@ -37,31 +47,37 @@ pub fn install_service(
     Ok(())
 }
 
-pub fn uninstall_service(_args: &UninstallArgs, _config_path: &Path) -> Result<()> {
-    if !crate::is_json_mode() {
-        println!("service management is not supported on this platform");
-    }
-    Ok(())
+pub(crate) fn installed_services() -> Result<Vec<super::InstalledService>> {
+    Ok(Vec::new())
 }
 
-pub fn uninstall_all(_args: &UninstallArgs) -> Result<()> {
-    if !crate::is_json_mode() {
-        println!("service management is not supported on this platform");
-    }
-    Ok(())
+pub(crate) fn prepare_uninstall(
+    _registered: bool,
+    _config: &Path,
+    _args: &crate::cli::UninstallArgs,
+) -> Result<bool> {
+    bail!("Service uninstall is not supported on this platform")
 }
 
-pub fn control_service(_cmd: crate::cli::ServiceCmd) -> Result<()> {
-    if !crate::is_json_mode() {
-        println!("service management is not supported on this platform");
-    }
+pub(crate) fn uninstall(_service: &super::InstalledService) -> Result<()> {
+    bail!("service uninstall is not supported on this platform")
+}
+
+pub(crate) fn remove_service_files(_config: &Path, _name: &str, _last: bool) -> Result<()> {
+    bail!("service uninstall is not supported on this platform")
+}
+
+pub(crate) fn remove_shared_binaries(_targets: &[super::InstalledService]) -> Result<()> {
+    bail!("service uninstall is not supported on this platform")
+}
+
+pub(crate) fn control_service(_action: &str, _targets: &[super::InstalledService]) -> Result<()> {
+    print_unsupported();
     Ok(())
 }
 
 pub fn upgrade_binary() -> Result<()> {
-    if !crate::is_json_mode() {
-        println!("service management is not supported on this platform");
-    }
+    print_unsupported();
     Ok(())
 }
 

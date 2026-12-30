@@ -46,11 +46,9 @@ jobs:
         run: cargo test --locked --release --target ${{ matrix.target }} --verbose
       - name: Build release
         run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Package release
-        shell: pwsh
-        run: |
-          $archive = "rathole-x-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/${{ matrix.target }}/release/rathole-x.exe" -DestinationPath $archive
+      - name: Package and verify portable CLI and guide
+        shell: powershell
+        run: ./packaging/windows/Portable.ps1 -CliPath target/${{ matrix.target }}/release/rathole-x.exe -OutputPath rathole-x-${{ matrix.target }}.zip
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -110,9 +108,15 @@ jobs:
           path: rathole-x-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  installer:
+    needs: windows
+    uses: ./.github/workflows/installer.yml
+    with:
+      reuse_release: true
+
   publish:
     name: Publish release
-    needs: [windows, linux]
+    needs: [windows, linux, installer]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:

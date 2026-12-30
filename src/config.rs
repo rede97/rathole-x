@@ -34,6 +34,12 @@ impl Deref for MaskedString {
     }
 }
 
+impl From<String> for MaskedString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
 impl From<&str> for MaskedString {
     fn from(s: &str) -> MaskedString {
         MaskedString(String::from(s))

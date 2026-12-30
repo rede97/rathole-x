@@ -12,6 +12,18 @@ cargo build --release
 
 You may need to pre-install [openssl](https://docs.rs/openssl/latest/openssl/index.html) dependencies in Unix-like systems.
 
+## Windows setup and portable ZIP (rathole-x)
+
+With stable Rust (MSVC) and Windows PowerShell 5.1 installed, run from the repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dist.ps1
+```
+
+This builds a local Debug kit in `dist\windows-debug` (or pass `-OutputDirectory PATH`). It verifies the embedded CLI, both setup languages and the portable ZIP without installing a service. Open `rathole-x-debug-setup.exe` for graphical setup, or extract `rathole-x-debug.zip` and double-click `guide.cmd`. Compare file hashes against `sha256sums.txt` after copying the kit.
+
+For a release build, run **Windows installer** in GitHub Actions to get x64 artifacts. The `v*` tag workflow packages the tested Windows CLI for x86, x64 and ARM64 and publishes the setup programs and ZIPs.
+
 ## Customize the Build
 
 `rathole` comes with lots of *crate features* that determine whether a certain feature will be compiled or not. Supported features can be checked out in `[features]` of [Cargo.toml](../Cargo.toml).

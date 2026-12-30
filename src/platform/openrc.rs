@@ -14,8 +14,8 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use tracing::warn;
 
-use crate::cli::{InstallArgs, UninstallArgs};
 use crate::config_edit::ServiceRole;
+use crate::platform::InstalledService;
 
 /// Directory holding the generated openrc-run scripts.
 const INITD_DIR: &str = "/etc/init.d";
@@ -133,11 +133,7 @@ fn shell_quote(path: &Path) -> Result<String> {
         .to_str()
         .ok_or_else(|| anyhow!("path {} is not valid UTF-8", path.display()))?;
     if s.contains('\'') || s.contains('\\') || s.contains('"') {
-        bail!(
-            "cannot embed path `{}` in an init.d script; move the file to a \
-             path without quotes or backslashes",
-            s
-        );
+        bail!("cannot embed path `{s}` in an init.d script; move the file to a path without quotes or backslashes");
     }
     if s.chars().any(char::is_whitespace) {
         Ok(format!("'{}'", s))
@@ -207,16 +203,23 @@ depend() {{
     ))
 }
 
-/// Find an existing init.d script for `name` under either role. The role
-/// stored in the config may be stale (hand-edited after install).
-fn existing_service(name: &str) -> Option<String> {
-    for role in [ServiceRole::Client, ServiceRole::Server] {
-        let svc = service_name(role, name);
-        if initd_path(&svc).exists() {
-            return Some(svc);
-        }
+fn registered_config(script: &str) -> Option<&Path> {
+    // Read the two literal assignments we generate. Never source a script.
+    let command = script
+        .lines()
+        .find_map(|line| line.strip_prefix("command="))?;
+    if command != super::INSTALLED_BINARY {
+        return None;
     }
-    None
+    let arg = script
+        .lines()
+        .find_map(|line| line.strip_prefix("command_args_foreground=\"run --config "))?
+        .strip_suffix('"')?;
+    super::registered_config_path(arg, '\'')
+}
+
+pub(super) fn installed_services() -> Result<Vec<InstalledService>> {
+    super::read_registrations(INITD_DIR, "", registered_config)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,42 +227,16 @@ fn existing_service(name: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// CLI flow for `service install`: write a restricted init.d script and start it.
-pub(crate) fn install_service(
-    args: &InstallArgs,
-    role: ServiceRole,
-    name: &str,
-    config_path: &Path,
-) -> Result<()> {
-    if args.allow_user_config {
-        bail!("--allow-user-config is unsafe for Linux managed services and is not supported");
-    }
+pub(crate) fn install_service(role: ServiceRole, name: &str, config_path: &Path) -> Result<()> {
     let svc = service_name(role, name);
-    println!("Installing {} service '{}':", role.key(), name);
-    println!("  Service:     {}", svc);
-    println!("  Config:      {}", config_path.display());
-    println!("  Access:      root-managed config; edits require sudo");
-    println!(
-        "  Runtime:     {} (CAP_NET_BIND_SERVICE only)",
-        super::SERVICE_ACCOUNT
-    );
-    println!("  Auto start:  enabled (default runlevel)");
+    super::print_install_plan(role, name, &svc, config_path, "enabled (default runlevel)");
 
-    super::ensure_root()?;
     if initd_path(&svc).exists() {
-        bail!(
-            "service '{}' already exists; run `rathole-x service uninstall --yes --name {}` first",
-            svc,
-            name
-        );
+        bail!("service '{svc}' already exists; run `rathole-x service uninstall --yes --name {name}` first");
     }
 
-    super::ensure_service_account()?;
-    super::write_version_stamp(config_path)?;
-    super::secure_managed_config(&crate::config_edit::version_path(config_path))?;
-    super::secure_managed_config(config_path)?;
+    let exe = super::prepare_install(config_path)?;
     ensure_openrc_runtime();
-
-    let exe = super::deploy_binary()?;
     let content = render_initd(&exe, config_path, &svc)?;
     let spath = initd_path(&svc);
     std::fs::write(&spath, content)
@@ -270,11 +247,7 @@ pub(crate) fn install_service(
     run_rc("rc-update", &["add", svc.as_str(), "default"])?;
     run_rc("rc-service", &[svc.as_str(), "start"])?;
 
-    println!("Service '{}' installed and started", svc);
-    println!(
-        "Run `rathole-x status --name {}` to inspect, `rathole-x config add --name {} ...` to configure (hot-reloaded).",
-        name, name
-    );
+    super::print_installed(&svc, name);
     Ok(())
 }
 
@@ -284,67 +257,23 @@ fn set_executable(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to chmod {}", path.display()))
 }
 
-/// CLI flow for `service uninstall`: stop the service, remove it from the
-/// runlevels, and delete the init.d script. The config remains protected unless
-/// `--purge` removes it. When the service is already gone the leftover files
-/// are still cleaned up (purge of the root-owned config requires root).
-pub(crate) fn uninstall_service(args: &UninstallArgs, config_path: &Path) -> Result<()> {
-    let name = config_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default")
-        .to_string();
-
-    println!("Uninstalling service '{}':", name);
-    if args.purge {
-        println!("  Config:      will be removed ({})", config_path.display());
-    } else {
-        println!("  Config:      will be kept ({})", config_path.display());
-    }
-
-    match existing_service(&name) {
-        Some(svc) => {
-            super::ensure_root()?;
-            // Best-effort: a stopped/crashed service must not block removal.
-            let _ = try_rc("rc-service", &[svc.as_str(), "stop"]);
-            let _ = try_rc("rc-update", &["delete", svc.as_str()]);
-            let spath = initd_path(&svc);
-            std::fs::remove_file(&spath)
-                .with_context(|| format!("failed to remove init.d script {}", spath.display()))?;
-            let _ = std::fs::remove_file(pidfile_path(&svc));
-            let _ = std::fs::remove_file(log_path(&svc));
-        }
-        None => {
-            println!(
-                "Service '{}' is not installed; cleaning up leftover files.",
-                name
-            );
-        }
-    }
-
-    super::remove_service_files(config_path, args.purge)?;
-
-    println!("Service '{}' stopped and removed", name);
-    println!(
-        "  Config:      {} ({})",
-        if args.purge {
-            "removed"
-        } else {
-            "kept protected"
-        },
-        config_path.display()
-    );
+pub(crate) fn uninstall_service(service: &InstalledService) -> Result<()> {
+    let svc = service_name(service.role, &service.name);
+    // Best-effort: a stopped/crashed service must not block removal.
+    let _ = try_rc("rc-service", &[svc.as_str(), "stop"]);
+    let _ = try_rc("rc-update", &["delete", svc.as_str()]);
+    let spath = initd_path(&svc);
+    std::fs::remove_file(&spath)
+        .with_context(|| format!("failed to remove init.d script {}", spath.display()))?;
+    let _ = std::fs::remove_file(pidfile_path(&svc));
+    let _ = std::fs::remove_file(log_path(&svc));
     Ok(())
 }
 
-/// Drive one service's OpenRC state. Resolves the service with a both-roles
-/// fallback (the config's role may be stale) and returns its name for the
-/// caller's per-service output.
-pub(crate) fn control_one(action: &str, name: &str, role: ServiceRole) -> Result<String> {
-    let svc = existing_service(name).unwrap_or_else(|| service_name(role, name));
+pub(crate) fn control_one(action: &str, service: &InstalledService) -> Result<()> {
+    let svc = service_name(service.role, &service.name);
     run_rc("rc-service", &[svc.as_str(), action])
-        .with_context(|| format!("failed to {} service '{}'", action, svc))?;
-    Ok(svc)
+        .with_context(|| format!("failed to {action} service '{svc}'"))
 }
 
 /// `rathole-x upgrade`: stop every service, replace the protected deployed
@@ -352,49 +281,53 @@ pub(crate) fn control_one(action: &str, name: &str, role: ServiceRole) -> Result
 pub(crate) fn upgrade_binary() -> Result<()> {
     let services = crate::config_edit::list_installed_services()?;
     if services.is_empty() {
-        println!("No installed services; nothing to upgrade.");
+        if !crate::is_json_mode() {
+            ui_println!(Warning, "No installed services; nothing to upgrade.");
+        }
         return Ok(());
     }
     super::ensure_root()?;
     ensure_openrc_runtime();
 
-    for (name, role) in &services {
-        let svc = existing_service(name).unwrap_or_else(|| service_name(*role, name));
+    for service in &services {
+        let svc = service_name(service.role, &service.name);
         if !try_rc("rc-service", &[svc.as_str(), "stop"]) {
             warn!("failed to stop '{}'", svc);
         }
     }
 
     let installed = super::deploy_binary()?;
-    for (name, role) in &services {
-        let svc = existing_service(name).unwrap_or_else(|| service_name(*role, name));
+    for service in &services {
+        let svc = service_name(service.role, &service.name);
         let script = initd_path(&svc);
         if !script.exists() {
             warn!("skipping missing init.d script '{}'", script.display());
             continue;
         }
-        let config = crate::config_edit::config_dir().join(format!("{}.toml", name));
-        let content = render_initd(&installed, &config, &svc)?;
+        let content = render_initd(&installed, &service.config, &svc)?;
         std::fs::write(&script, content)
             .with_context(|| format!("failed to rewrite init.d script {}", script.display()))?;
         set_executable(&script)?;
     }
 
     let started = start_services_best_effort(&services);
-    println!(
-        "Updated {} and restarted {} service(s).",
-        installed.display(),
-        started
-    );
+    if !crate::is_json_mode() {
+        ui_println!(
+            Success,
+            "Updated {} and restarted {} service(s).",
+            installed.display(),
+            started
+        );
+    }
     Ok(())
 }
 
 /// Start every listed service, logging failures without stopping. Returns
 /// the number of services successfully started.
-fn start_services_best_effort(services: &[(String, ServiceRole)]) -> usize {
+fn start_services_best_effort(services: &[InstalledService]) -> usize {
     let mut started = 0usize;
-    for (name, role) in services {
-        let svc = existing_service(name).unwrap_or_else(|| service_name(*role, name));
+    for service in services {
+        let svc = service_name(service.role, &service.name);
         if try_rc("rc-service", &[svc.as_str(), "start"]) {
             started += 1;
         } else {
@@ -518,6 +451,25 @@ mod tests {
         assert!(content.contains("respawn_delay=3\n"));
         assert!(content.contains("rc_ulimit=\"-n 1048576\"\n"));
         assert!(content.contains("after net firewall\n"));
+    }
+
+    #[test]
+    fn reads_only_the_absolute_config_in_generated_foreground_args() {
+        let exe = super::super::installed_binary_path();
+        let svc = "rathole-x-client-office";
+        for path in [
+            "/etc/rathole-x/office.toml",
+            "/opt/custom dir/legacy config.toml",
+        ] {
+            let config = Path::new(path);
+            let script = render_initd(&exe, config, svc).unwrap();
+            assert_eq!(registered_config(&script), Some(config));
+        }
+        let relative = render_initd(&exe, Path::new("local.toml"), svc).unwrap();
+        assert_eq!(registered_config(&relative), None);
+        let unrelated =
+            render_initd(Path::new("/bin/other"), Path::new("/tmp/a.toml"), svc).unwrap();
+        assert_eq!(registered_config(&unrelated), None);
     }
 
     #[test]

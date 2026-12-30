@@ -1579,6 +1579,7 @@ dependencies = [
  "notify",
  "p12",
  "rand",
+ "rustix",
  "rustls-native-certs",
  "rustls-pemfile",
  "serde",

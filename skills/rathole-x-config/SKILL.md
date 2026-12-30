@@ -13,20 +13,25 @@ applies changes without restarts.
 ## Non-negotiable rules
 
 1. **Never hand-edit TOML.** All config changes go through
-   `rathole-x config add|set|remove`. Hand-written edits bypass validation,
+   `rathole-x config add|set|remove|import`. Hand-written edits bypass validation,
    version stamps, and atomic writes.
 2. **Read before write.** Start with `rathole-x status --json` (and
    `config list --json`) to learn the current state; never assume.
-3. **Destructive or privileged operations need `--yes`.** Without it,
-   unattended invocations fail with an actionable error. Service lifecycle
+3. **Ask for authorization first.** Unattended `service install`,
+   `service uninstall`, `config remove` and `upgrade` require `--yes`.
+   `config add --yes` disables prompts; `config set` has no `--yes`. Service lifecycle
    commands (`service install|uninstall|start|stop|restart`) need root on
    Linux (`sudo`) / elevation on Windows.
 4. **Never stop or uninstall a service the user did not ask you to touch.**
-   `status` is read-only and safe; everything under `service` is not.
+   Uninstall always deletes the original config after backing it up. Report
+   `result.backup_path` (or `result.backups[].backup_path` with `--all`).
+   Move the backup to approved secure storage before the temp directory is
+   cleared. Do not echo its contents. A null path means the file was absent.
 5. **One process, one role.** A config holds exactly one of `[server]` or
    `[client]`. Both roles on one host = two services with two configs.
 6. **Tokens are secrets.** Let the CLI auto-generate them; never invent weak
-   ones, never echo them into logs or chat. Outputs mask them as `••••`.
+   ones, never echo them into logs or chat. Config JSON can contain raw
+   tokens, passwords and private keys. Prefer `status` for inspection.
 
 ## Download the binary first (no manual browsing)
 
@@ -96,16 +101,21 @@ or which local service to expose.
 ### 1. Inspect
 
 ```bash
-rathole-x status --json                      # service state + config tree + runtime snapshot
-rathole-x config list -c <config> --json     # installed config contents (masked)
+rathole-x status --json                      # registrations: result.services[]; files only: result.uninstalled_configs[]
+rathole-x status <n> --json           # one service: config + runtime
+rathole-x config list -c <config>            # forwards in a file, masked
 ```
 
 The JSON envelope is exactly one of:
 `{"ok": true, "result": ...}` or `{"ok": false, "error": {"message": ...}}`.
-On `ok: false`, surface `error.message` to the user verbatim; do not retry
+On `ok: false`, redact secrets from `error.message` before reporting; do not retry
 blindly.
 
 ### 2. Install (first deployment on a host)
+
+Choose a unique short name per host. Each registration owns `<n>.toml`;
+there is no implicit default name. Do not treat a retained file as a
+registered service. A new install can reuse its same-role config.
 
 ```bash
 sudo rathole-x service install server --name <n> --yes   # or: client
@@ -122,7 +132,7 @@ install directory (Windows).
 Server example (expose SSH of the client as :2222 on the server):
 
 ```bash
-sudo rathole-x config set -c /etc/rathole-x/<n>.toml --server --bind-addr 0.0.0.0:2333 --yes
+sudo rathole-x config set -c /etc/rathole-x/<n>.toml --server --bind-addr 0.0.0.0:2333
 sudo rathole-x config add -c /etc/rathole-x/<n>.toml myssh --type tcp \
     --bind-addr 0.0.0.0:2222 --yes
 ```
@@ -131,16 +141,16 @@ Client example (forward local :22):
 
 ```bash
 sudo rathole-x config set -c /etc/rathole-x/<n>.toml --client \
-    --remote-addr <server-public-ip>:2333 --yes
+    --remote-addr <server-public-ip>:2333
 sudo rathole-x config add -c /etc/rathole-x/<n>.toml myssh --type tcp \
-    --local-addr 127.0.0.1:22 --yes
+    --local-addr 127.0.0.1:22 --token "$SERVER_TOKEN" --yes
 ```
 
 The token is auto-generated on `config add` and shown in that command's
 result — add the service on the peer with the same value:
 `config add -c <peer-config> <name> --token <value> ...`. To set one shared
 token for every service lacking its own, use
-`config set -c <config> --default-token <value> --yes`. Transfer tokens only
+`config set -c <config> --default-token <value>`. Transfer tokens only
 through a secure channel.
 
 Migrating an existing upstream rathole or older rathole-x config file into a
@@ -160,13 +170,13 @@ declare exactly one of `[client]`/`[server]`, matching the target's role.
 ### 4. Verify
 
 ```bash
-rathole-x status --json
+rathole-x status <n> --json
 ```
 
 - `result.runtime.services.<name>.state` should become `connected`
   (`retrying`/`waiting` means the peer side is missing or the token/address
   is wrong; `result.runtime.services.<name>.last_error.message` says why).
-- `runtime: null` means the process is not running — check
+- `runtime: null` means no local snapshot is available — check `runtime_availability.reason` and
   `systemctl status rathole-x-<role>-<n>` (or `rc-service`), never guess.
 
 Config edits hot-reload; no restart is needed after `config add|set|remove`.

@@ -10,8 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use tracing::{error, warn};
 
-use crate::cli::{InstallArgs, ServiceCmd, UninstallArgs};
+use crate::cli::InstallArgs;
 use crate::config_edit::{self, ServiceRole};
+use crate::platform::InstalledService;
 use crate::runtime_status::{
     snapshot, status_name_for_config, RuntimeRegistry, RuntimeSnapshot, MAX_STATUS_RESPONSE,
     STATUS_REQUEST,
@@ -19,7 +20,8 @@ use crate::runtime_status::{
 
 pub(crate) const SERVICE_ACCOUNT: &str = "rathole-x";
 pub(crate) const SERVICE_GROUP: &str = "rathole-x";
-const INSTALLED_BINARY: &str = "/usr/local/lib/rathole-x/rathole-x";
+pub(super) const INSTALLED_BINARY: &str = "/usr/local/lib/rathole-x/rathole-x";
+const VERSION_HEADER: &str = "# Written by rathole-x service install.";
 
 /// The protected, root-owned deployed binary the service definitions
 /// execute — never the user-supplied `current_exe()` path.
@@ -41,6 +43,67 @@ fn init() -> Result<Init> {
     }
     bail!("no supported Linux init system found; rathole-x supports systemd and OpenRC")
 }
+
+pub(crate) fn installed_services() -> Result<Vec<InstalledService>> {
+    match init() {
+        Ok(Init::Systemd) => super::systemd::installed_services(),
+        Ok(Init::OpenRc) => super::openrc::installed_services(),
+        // Standalone status and config operations also work without an init system.
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Only the active backend's own registrations are authoritative. Neither the
+/// presence nor the contents of a config file determine service membership.
+pub(super) fn read_registrations(
+    directory: &str,
+    suffix: &str,
+    registered_config: fn(&str) -> Option<&Path>,
+) -> Result<Vec<InstalledService>> {
+    let mut services = Vec::new();
+    let entries = std::fs::read_dir(directory)
+        .with_context(|| format!("failed to list service registrations in {directory}"))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read entry in {directory}"))?;
+        let filename = entry.file_name();
+        let Some((name, role)) = filename
+            .to_str()
+            .and_then(|file| file.strip_suffix(suffix))
+            .and_then(super::parse_service_name)
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read service registration {}", path.display()))?;
+        if let Some(config) = registered_config(&contents) {
+            services.push(InstalledService {
+                name: name.to_owned(),
+                role,
+                config: config.to_path_buf(),
+            });
+        }
+    }
+    Ok(services)
+}
+
+/// The generators emit one final absolute argument, quoted only for whitespace.
+/// Reject extra arguments and unmatched quotes rather than interpreting them.
+pub(super) fn registered_config_path(arg: &str, quote: char) -> Option<&Path> {
+    let raw = if let Some(quoted) = arg.strip_prefix(quote) {
+        quoted.strip_suffix(quote)?
+    } else if arg.chars().any(char::is_whitespace) {
+        return None;
+    } else {
+        arg
+    };
+    let path = Path::new(raw);
+    (path.is_absolute() && !raw.contains([quote, '"', '\\', '\0'])).then_some(path)
+}
+
 unsafe extern "C" {
     fn geteuid() -> u32;
 }
@@ -64,11 +127,12 @@ fn command_ok(program: &str, args: &[&str]) -> Result<()> {
 fn exists(database: &str, key: &str) -> bool {
     Command::new("getent")
         .args([database, key])
+        .stdout(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
 }
-pub(crate) fn ensure_service_account() -> Result<()> {
+fn ensure_service_account() -> Result<()> {
     ensure_root()?;
     if !exists("group", SERVICE_GROUP)
         && !Command::new("groupadd")
@@ -130,54 +194,109 @@ pub(crate) fn secure_managed_config(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn write_version_stamp(config: &Path) -> Result<()> {
+fn write_version_stamp(config: &Path) -> Result<()> {
     let version = config_edit::version_path(config);
     std::fs::write(
         &version,
         format!(
-            "# Written by rathole-x service install.\nversion = {}\n",
+            "{VERSION_HEADER}\nversion = {}\n",
             crate::cli::major_version()
         ),
     )
     .with_context(|| format!("failed to write {}", version.display()))?;
     secure_managed_config(&version)
 }
+
+pub(super) fn prepare_install(config: &Path) -> Result<PathBuf> {
+    ensure_service_account()?;
+    secure_managed_config(config)?;
+    write_version_stamp(config)?;
+
+    // Only upgrade may replace the shared executable of existing services.
+    let installed = installed_binary_path();
+    if installed.is_file() && !installed_services()?.is_empty() {
+        return Ok(installed);
+    }
+    deploy_binary()
+}
+
 pub(crate) fn deploy_binary() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
     ensure_root()?;
     let dest = installed_binary_path();
     std::fs::create_dir_all(dest.parent().expect("installed path has parent"))?;
-    std::fs::copy(
-        std::env::current_exe().context("failed to resolve current executable")?,
-        &dest,
-    )
-    .with_context(|| format!("failed to install binary to {}", dest.display()))?;
-    command_ok("chown", &["root:root", INSTALLED_BINARY])?;
-    command_ok("chmod", &["0755", INSTALLED_BINARY])?;
+    let source = std::env::current_exe().context("failed to resolve current executable")?;
+    // Never truncate a live executable, including when the CLI itself is the
+    // deployed binary. Publish the fully prepared inode in a single rename.
+    let temp = dest.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
+    let mut output = std::fs::File::create_new(&temp)
+        .with_context(|| format!("failed to create {}", temp.display()))?;
+    let result = (|| -> std::io::Result<()> {
+        std::io::copy(&mut std::fs::File::open(source)?, &mut output)?;
+        std::os::unix::fs::chown(&temp, Some(0), Some(0))?;
+        output.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        drop(output);
+        std::fs::rename(&temp, &dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.with_context(|| format!("failed to install binary to {}", dest.display()))?;
     Ok(dest)
 }
-pub(crate) fn remove_service_files(config: &Path, purge: bool) -> Result<()> {
-    if purge && config.exists() {
-        // Deleting a root-owned config requires root; fail loudly instead
-        // of claiming the config was removed.
-        ensure_root()?;
-        std::fs::remove_file(config)
-            .with_context(|| format!("failed to remove config {}", config.display()))?;
+
+pub(crate) fn remove_service_files(config: &Path, _name: &str, last_in_dir: bool) -> Result<()> {
+    if !last_in_dir {
+        return Ok(());
     }
+    // Never remove an unrelated version.toml next to a custom config.
     let version = config_edit::version_path(config);
-    let others = config
-        .parent()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.path().extension().is_some_and(|x| x == "toml") && e.path() != version)
-        })
-        .unwrap_or(false);
-    if !others && version.exists() {
-        std::fs::remove_file(&version)
-            .with_context(|| format!("failed to remove version stamp {}", version.display()))?;
+    if !version.try_exists()? || !std::fs::read(&version)?.starts_with(VERSION_HEADER.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::remove_file(&version)
+        .with_context(|| format!("failed to remove version stamp {}", version.display()))
+}
+
+fn check_install_args(args: &InstallArgs) -> Result<()> {
+    if args.allow_user_config {
+        bail!("--allow-user-config is unsafe for Linux managed services and is not supported");
     }
     Ok(())
+}
+
+pub(super) fn print_install_plan(
+    role: ServiceRole,
+    name: &str,
+    service: &str,
+    config: &Path,
+    auto_start: &str,
+) {
+    if crate::is_json_mode() {
+        return;
+    }
+    ui_println!(Command, "Installing {} service '{}':", role.key(), name);
+    ui_println!(Command, "  Service:     {}", service);
+    ui_println!(Muted, "  Config:      {}", config.display());
+    ui_println!(
+        Muted,
+        "  Access:      root-managed config; edits require sudo"
+    );
+    ui_println!(
+        Muted,
+        "  Runtime:     {} (CAP_NET_BIND_SERVICE only)",
+        SERVICE_ACCOUNT
+    );
+    ui_println!(Muted, "  Auto start:  {}", auto_start);
+}
+
+pub(super) fn print_installed(service: &str, name: &str) {
+    if crate::is_json_mode() {
+        return;
+    }
+    ui_println!(Success, "Service '{}' installed and started", service);
+    ui_println!(Example, "Run `rathole-x status {name}` to inspect, `rathole-x guide add --name {name}` to configure (hot-reloaded).");
 }
 
 pub fn install_service(
@@ -186,59 +305,47 @@ pub fn install_service(
     name: &str,
     config: &Path,
 ) -> Result<()> {
-    if args.allow_user_config {
-        bail!("--allow-user-config is unsafe for Linux managed services and is not supported");
-    }
+    check_install_args(args)?;
     ensure_root()?;
-    ensure_service_account()?;
-    secure_managed_config(config)?;
     match init()? {
-        Init::Systemd => super::systemd::install_service(args, role, name, config),
-        Init::OpenRc => super::openrc::install_service(args, role, name, config),
+        Init::Systemd => super::systemd::install_service(role, name, config),
+        Init::OpenRc => super::openrc::install_service(role, name, config),
     }
 }
 
-pub fn uninstall_service(args: &UninstallArgs, config: &Path) -> Result<()> {
+pub(crate) fn prepare_uninstall(
+    registered: bool,
+    config: &Path,
+    _args: &crate::cli::UninstallArgs,
+) -> Result<bool> {
+    if registered || config.parent() == Some(config_edit::config_dir().as_path()) {
+        ensure_root()?;
+    }
+    Ok(false)
+}
+
+pub(crate) fn uninstall(service: &InstalledService) -> Result<()> {
     match init()? {
-        Init::Systemd => super::systemd::uninstall_service(args, config),
-        Init::OpenRc => super::openrc::uninstall_service(args, config),
+        Init::Systemd => super::systemd::uninstall_service(service),
+        Init::OpenRc => super::openrc::uninstall_service(service),
     }
 }
 
-pub fn uninstall_all(args: &UninstallArgs) -> Result<()> {
-    for (name, _) in config_edit::list_installed_services()? {
-        uninstall_service(
-            args,
-            &config_edit::config_dir().join(format!("{name}.toml")),
-        )?;
+pub(crate) fn remove_shared_binaries(targets: &[InstalledService]) -> Result<()> {
+    if !targets.is_empty() && Path::new(INSTALLED_BINARY).try_exists()? {
+        std::fs::remove_file(INSTALLED_BINARY)
+            .with_context(|| format!("failed to remove {INSTALLED_BINARY}"))?;
     }
-    let _ = std::fs::remove_file(INSTALLED_BINARY);
     Ok(())
 }
 
-pub fn control_service(cmd: ServiceCmd) -> Result<()> {
-    let (action, args) = match &cmd {
-        ServiceCmd::Start(args) => ("start", args),
-        ServiceCmd::Stop(args) => ("stop", args),
-        ServiceCmd::Restart(args) => ("restart", args),
-        _ => unreachable!(),
-    };
-    let services = config_edit::list_installed_services()?;
-    let names = if args.all {
-        services.iter().map(|(name, _)| name.clone()).collect()
-    } else {
-        vec![args.name.clone().unwrap_or_else(|| "default".into())]
-    };
-    for name in names {
-        let role = services
-            .iter()
-            .find(|(installed_name, _)| installed_name == &name)
-            .map(|(_, role)| *role)
-            .unwrap_or(ServiceRole::Server);
-        let _ = match init()? {
-            Init::Systemd => super::systemd::control_one(action, &name, role)?,
-            Init::OpenRc => super::openrc::control_one(action, &name, role)?,
-        };
+pub(crate) fn control_service(action: &str, targets: &[InstalledService]) -> Result<()> {
+    let backend = init()?;
+    for service in targets {
+        match backend {
+            Init::Systemd => super::systemd::control_one(action, service)?,
+            Init::OpenRc => super::openrc::control_one(action, service)?,
+        }
     }
     Ok(())
 }

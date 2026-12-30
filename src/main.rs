@@ -1,39 +1,28 @@
 use std::ffi::OsString;
+use std::process::ExitCode;
 
-use anyhow::Result;
-use clap::{error::ErrorKind, Parser};
+use rathole::output::{self, requests_json, Style};
 use rathole::{run, Cli};
 use tokio::{signal, sync::broadcast};
 use tracing_subscriber::EnvFilter;
 
-fn argv_requests_json(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg == "--json")
-}
-
 fn exit_after_parse_error(error: clap::Error, json: bool) -> ! {
-    let human_help = matches!(
-        error.kind(),
-        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-    );
-    if json && !human_help {
+    if json && error.use_stderr() {
         println!(
             "{}",
-            serde_json::json!({
-                "ok": false,
-                "error": { "message": error.to_string().trim() },
-            })
+            serde_json::json!({"ok": false, "error": { "message": error.to_string().trim() }})
         );
+        std::process::exit(2);
     }
-    let code = if human_help { 0 } else { 2 };
-    let _ = error.print();
-    std::process::exit(code);
+    error.exit()
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let args = Cli::try_parse()
-        .unwrap_or_else(|error| exit_after_parse_error(error, argv_requests_json(&raw_args)));
+async fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    let json = requests_json(&raw_args[1..]);
+    let args =
+        Cli::parse_argv(raw_args).unwrap_or_else(|error| exit_after_parse_error(error, json));
     // The UAC elevation relay: the elevated child runs hidden and writes all
     // its output into a log file that the waiting parent replays.
     if let Some(path) = &args.elevated_log {
@@ -97,19 +86,33 @@ async fn main() -> Result<()> {
         // would silently shadow it (try_init fails when a global default
         // exists) and every service log line would be lost to the void.
         if !args.is_service_run() {
-            let is_atty = atty::is(atty::Stream::Stdout);
-
-            let level = "info"; // if RUST_LOG not present, use `info` level
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from(level)),
-                )
-                .with_ansi(is_atty)
-                .init();
+            // Management commands already describe their progress. Keep verbose
+            // diagnostics opt-in and separate from the JSON stdout envelope.
+            let foreground = matches!(args.command, Some(rathole::Commands::Run(_)));
+            let level = if foreground { "info" } else { "warn" };
+            let subscriber = tracing_subscriber::fmt().with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::from(level)),
+            );
+            if foreground {
+                subscriber.with_ansi(output::stdout_color()).init();
+            } else {
+                subscriber
+                    .with_writer(std::io::stderr)
+                    .with_ansi(output::stderr_color())
+                    .init();
+            }
         }
     }
 
-    run(args, shutdown_rx).await
+    match run(args, shutdown_rx).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if !json {
+                eprintln!("{}", Style::Error.stderr(format_args!("Error: {error:?}")));
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,13 +121,13 @@ mod tests {
 
     #[test]
     fn raw_argv_detects_json_before_clap_reports_an_error() {
-        assert!(argv_requests_json(&[
+        assert!(requests_json(&[
             OsString::from("config"),
             OsString::from("list"),
             OsString::from("--json"),
             OsString::from("--unknown"),
         ]));
-        assert!(!argv_requests_json(&[
+        assert!(!requests_json(&[
             OsString::from("config"),
             OsString::from("list")
         ]));

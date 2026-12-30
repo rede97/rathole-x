@@ -17,89 +17,126 @@ rathole, like [frp](https://github.com/fatedier/frp) and [ngrok](https://github.
 
 # rathole-x (fork)
 
-`rathole-x` is an enhanced fork of [rathole](https://github.com/rapiz1/rathole) that keeps the **wire protocol 100% upstream-compatible** — upstream rathole clients and servers interoperate with `rathole-x` — while adding a subcommand-driven CLI, zero-config-file-handcrafting workflows, and deeper platform integration. The binary name is `rathole-x`.
+[Download rathole-x for Windows or Linux](https://github.com/rede97/rathole-x/releases/latest) · [Build from source](docs/build-guide.md) · [简体中文](README-zh.md#rathole-x-fork)
 
-## Who it is for
+`rathole-x` keeps [rathole](https://github.com/rapiz1/rathole)'s wire protocol and adds a CLI for installing services, managing forwards and checking live connections. Use **`rathole-x`**, not the upstream `rathole` binary, for the commands below. No hand-written TOML is needed.
 
-`rathole-x` is built for self-hosted, single-admin environments where installing and operating the relay should be safe and uneventful:
+## Architecture: reach a private SSH server
 
-- **Personal x64 hosts and home servers** — expose SSH, a NAS, or a home-lab service behind NAT; installed once as a boot-enabled systemd/OpenRC service.
-- **Public servers (VPS)** — the relay side, deployed with the same one-command service install.
-- **Raspberry Pi and other ARM boards** — Debian/Raspberry Pi OS (32-bit armv7 and 64-bit) and Alpine run the static musl binaries (zero system dependencies); a Docker image is available for container-first setups.
-- **Personal Windows machines** — a real SCM service installed through a UAC-guided flow, not a scheduled-task workaround.
+Suppose SSH already works at `127.0.0.1:22` on a home PC behind NAT. You want to reach it at `relay.example.com:2222` through a public VPS. Replace `relay.example.com` with the real address of your VPS.
 
-In every scenario the same secure-by-default tooling does the work: `service install` registers a least-privilege system service, `config add|set|remove` manages configuration without hand-editing TOML, `status` inspects runtime state without elevation, and hot reload applies changes in place.
+```mermaid
+flowchart LR
+    User["SSH user"] -->|"TCP 2222"| Relay
+    subgraph Public["Public VPS"]
+        Relay["relay · server"]
+        RelayConfig["relay.toml"] -.->|"hot reload"| Relay
+    end
+    subgraph Private["Home PC behind NAT"]
+        Home["home · client"]
+        HomeConfig["home.toml"] -.->|"hot reload"| Home
+        Home -->|"127.0.0.1:22"| SSH["SSH server"]
+    end
+    Home -.->|"Opens control connection to TCP 2333"| Relay
+    Relay <-->|"ssh forward · tunnel data"| Home
+```
 
-## Design philosophy
+The home PC initiates the tunnel. No inbound port mapping is needed on its router. On the VPS, allow **2333/TCP** from the client and **2222/TCP** from authorized SSH users only. The tunnel token does **not** replace SSH authentication.
 
-- **One binary, subcommand-driven CLI.** Human-friendly: interactive prompts plus auto-generated tokens and noise keys. Agent-friendly: everything is available as flags, with `--json` output and a `--yes` non-interactive mode.
-- **Zero config-file handcrafting.** `service install <server|client>` deploys a system service with a role-specific skeleton config; `config add`/`config set` manage everything; hot reload applies changes without restarting.
-- **One process, one role.** Every foreground or installed process runs exactly one role (server or client) from one role-specific config. To run both on a host, configure and run two independent processes.
-- **Upstream-compatible wire protocol.** `rathole-x` speaks the same wire protocol as upstream rathole, so the two interoperate.
-- **Platform integration.** Windows SCM service plus UAC elevation; Linux systemd and OpenRC services (see [docs/linux-service.md](docs/linux-service.md)).
-- **Secure defaults.** Tokens are mandatory; config edits are gated by the actual file permissions — the CLI probes whether the current user can write the config and elevates (UAC) only when not; the service binary is copied into `ProgramData` and is not replaceable by non-admins. Read-only status (SCM state, runtime connection snapshot, and the installed config tree) is readable by local users without UAC; `permission denied`, `missing`, and `unavailable` are reported distinctly.
+|What you choose|Public VPS|Home PC|
+|---|---|---|
+|Local system service (`--name`)|`relay`|`home`|
+|Role, one per process|`server` listens for clients|`client` connects out|
+|Control address (`config set`)|`--bind-addr 0.0.0.0:2333`|`--remote-addr relay.example.com:2333`|
+|Forward (`config add`)|`ssh` → `--bind-addr 0.0.0.0:2222`|`ssh` → `--local-addr 127.0.0.1:22`|
 
-## Agent skills
-
-`rathole-x` ships agent-consumable skills for AI coding and automation assistants that operate the CLI on a user's behalf. The CLI is agent-friendly by design — every operation is a subcommand, `--json` emits exactly one machine-readable envelope, `--yes` enables unattended use — and the skill documents the full workflow: downloading and verifying the release binary for the host architecture, installing the service, managing entries with `config add|set|remove`, and verifying with `status --json`.
-
-- [rathole-x-config](skills/rathole-x-config/SKILL.md) — configure and deploy relays end-to-end through the CLI: service install, config management, transport selection, token handling, and failure triage. The `.md` front matter includes a `description` field usable as a tool/agent definition.
-
-## New features over upstream
-
-- **Subcommand-driven CLI** — `run` (run the daemon), `config add|remove|list|set|import` (manage the service configuration, or migrate an old config file in), `status` (service state + config tree), `genkey` (generate a noise keypair), `service install|uninstall|start|stop|restart` (system service lifecycle), `upgrade` (update the installed binary). See [CLI reference](#cli-reference) for flags.
-- **Single-role execution** — a config containing both sections must be run explicitly with `run --server` or `run --client`; normal deployment uses two independently configured processes.
-- **Auto-generated tokens and noise keys** — `config add`/`config set` generate them when omitted.
-- **Hot reload via atomic writes** — `config add`/`config set`/`config remove` rewrite the config atomically; the running service hot-reloads it without a restart.
-- **Windows service install** — `service install server|client --name <n>` registers a named AutoStart SCM service that runs as `NT AUTHORITY\LocalService` with a **restricted per-service SID**, never LocalSystem. The shared protected binary is read/execute-only to installed `NT SERVICE\rathole-x-<role>-<n>` SIDs; each service gets a protected log directory; installed configs remain read-only for local users so `status` works without UAC, while only Administrators can edit by default (`--allow-user-config` grants Users write).
-- **Linux systemd / OpenRC service install** — the same `service install server|client --name <n>` works on both init systems (detected at runtime): systemd gets a boot-enabled restricted non-root unit; OpenRC distros (Alpine, Gentoo) get an openrc-run script that runs the daemon as `rathole-x` via `command_args_foreground`, with root retaining only supervisor/pid/log lifecycle duties. Both allow low ports only through `CAP_NET_BIND_SERVICE`.
-- **Role skeleton auto-creation** — `service install` creates a role-specific skeleton config when none exists.
+One service owns one config and can carry multiple forwards. **Match the forward name, `--type` (`tcp` or `udp`) and token on both hosts.** The system service names can differ. `--transport` is a separate setting for the whole tunnel, not a forward's protocol.
 
 ## Quick start (Windows)
 
-1. Install the services from an elevated shell — one named process per role; to run both server and client on a host, install two services. You will be asked to confirm (or pass `--yes` to skip; unattended and JSON invocations fail with an actionable error unless `--yes` is passed). A role skeleton config is created if missing, the binary is copied next to the configs, and a Windows SCM service (AutoStart) is registered with UAC elevation:
+### 1. Choose the installer or terminal guide
 
-```bash
-# Server (public IP)
-./rathole-x service install server --yes --name relay
+**Windows installer:** download `rathole-x-x86_64-pc-windows-msvc-setup.exe` from [Releases](https://github.com/rede97/rathole-x/releases/latest) for most PCs. Choose `aarch64` for Windows on ARM or `i686` for 32-bit Windows. Open it and approve UAC. Setup uses Chinese on a Chinese Windows display and English otherwise. It installs one automatic service with its first forward. It won't replace an existing service or config.
 
-# Client (behind NAT)
-./rathole-x service install client --yes --name home-nas
+**Portable ZIP:** extract the whole archive, then double-click `guide.cmd` to open the English menu. The window stays open so you can copy a generated token or backup path. Alternatively, open PowerShell beside `rathole-x.exe` and run `.\rathole-x.exe guide` or `.\rathole-x.exe guide install` for setup. Windows requests UAC only after you review and confirm the changes. On Linux use `sudo ./rathole-x guide install`.
+
+### 2. Fill in one service on each host
+
+|Field|Public server (VPS)|Private client (home PC)|
+|---|---|---|
+|Service name / role|`relay` / Server|`home` / Client|
+|Tunnel listener / server address|`0.0.0.0:2333`|Your real VPS address, e.g. `relay.example.com:2333`|
+|Forward name / protocol|`ssh` / TCP|`ssh` / TCP|
+|Published address / local target|`0.0.0.0:2222`|`127.0.0.1:22`|
+|Token|Keep the generated token (blank in the terminal generates one).|Paste the **same** token securely.|
+
+Finish the public host first. Copy the generated token before closing the window. Use **Install and start** once on each machine. Allow the client to reach TCP 2333 and restrict TCP 2222 to authorized users in the firewall. Do not install a second service to add another port.
+
+For an existing service, run these commands from the ZIP directory or the installed CLI directory (normally `%ProgramData%\rathole-x`):
+
+```powershell
+.\rathole-x.exe status
+.\rathole-x.exe guide add --name home
+.\rathole-x.exe guide status
 ```
 
-2. Add a service. The demo below exposes a NAS ssh service: the same name pairs the server and client sides, and tokens are auto-generated:
+`guide add` prompts for missing connection settings. Leave the next forward name empty to review a batch, or use `guide add ssh --name home` for one entry. Changes hot-reload. Cancel at review to discard everything. `guide add -c home.toml` edits a standalone file without installing a service. For scripts, use `config add` with explicit flags instead.
 
-```bash
-# Server (public IP): expose port 5202 to the Internet
-./rathole-x config add --name relay --server "name:my_nas_ssh;bind:0.0.0.0:5202"
+When you paste a token, dots appear immediately. Backspace removes the last character. To remove a forward, run `guide remove --name home` or `guide remove -c home.toml`. Pick a name, check the protocol and address, then confirm. This keeps the config file and service. Esc or **No** cancels.
 
-# Client (behind NAT): point at the server once, then forward to the NAS
-# ssh daemon on port 22
-./rathole-x config set --name home-nas --client --remote-addr myserver.com:2333
-./rathole-x config add --name home-nas --client "name:my_nas_ssh;local:127.0.0.1:22"
+Colors follow the output terminal by default. `--color always` forces color, `--color never` disables it, and `--json` is always plain. Run `.\rathole-x.exe --help` for examples or `.\rathole-x.exe help guide` for interactive tasks.
+
+### 3. Verify from each side
+
+```powershell
+# On the VPS: inspect the service, then list just the configured forwards
+.\rathole-x.exe status relay
+.\rathole-x.exe config list --name relay
+
+# On the home PC
+.\rathole-x.exe status home
+
+# From an allowed SSH client: use the home PC's account
+ssh -p 2222 username@relay.example.com
 ```
 
-3. Check the service state and the configuration tree:
+`status home` and `status --name home` are equivalent. `status` lists registered services separately from configuration files without a service. A stopped service is still installed. `status -c home.toml` inspects a specific file. No administrator rights are required.
 
-```bash
-./rathole-x status
-```
+### One service, one named config
 
-4. Uninstall a service. `version.toml` is removed with the last service; the config file is kept unless `--purge` is passed:
+`service install client --name my_thinkpad` uses `%ProgramData%\rathole-x\my_thinkpad.toml` on Windows or `/etc/rathole-x/my_thinkpad.toml` on Linux. There is no implicit `default.toml`. Choose a unique name per host, including across roles. `version.toml` is directory metadata, not a service.
 
-```bash
-./rathole-x service uninstall --yes --name relay
-./rathole-x service uninstall --yes --name home-nas
-```
+- `--name` is required unless `-c` supplies a path like `C:\relays\my_thinkpad.toml`. If both are given, the names must match. Use a dedicated service directory.
+- Retrying a failed install reuses an existing valid config of the same role. A successful uninstall removes the original after backing it up, so a fresh install starts with a new config.
+- A retained `default.toml` can still be inspected with `status default`. It is never automatically selected for edits, granted service permissions or targeted by `--all`. Use `-c` to edit a file that has no registered service.
 
-> **Linux systemd / OpenRC**: run the same commands under `sudo` (`sudo rathole-x service install server --yes --name relay`). systemd writes, enables and starts `rathole-x-server-relay.service`; OpenRC (Alpine, Gentoo) writes `/etc/init.d/rathole-x-server-relay` and registers it through `rc-update add default`. Both run the protected root:root `0755` binary at `/usr/local/lib/rathole-x/rathole-x` as the dedicated non-login `rathole-x:rathole-x` account, never root. Linux has no self-elevation: non-root runs fail with `please run with sudo`. See [docs/linux-service.md](docs/linux-service.md).
+|What you see|What to check|
+|---|---|
+|`Running` but no forwards|The process is up. Add a forward to the right service with `guide add --name NAME`.|
+|Server `waiting`|Check that the client has a forward with the same name and token.|
+|Client `retrying`|Check the control address, firewall on 2333, transport and credentials.|
+|Connected, but SSH fails|Test local SSH on the home PC and check the VPS firewall on 2222.|
+|No runtime snapshot|Run `status home --json` and inspect `result.runtime_availability.reason` and `result.config.access`.|
 
 ## Service lifecycle
 
-- `rathole-x service start|stop|restart [--name N | --all]` — drive the SCM state of installed services (UAC elevated when needed).
-- `rathole-x upgrade --yes` — update the installed binary in place: stops every service, replaces the shared binary with the running one, starts them again.
-- `rathole-x service uninstall --yes --all` — remove every installed service and the shared binary while keeping configs; add `--purge` to remove every config too.
-- A normal `service uninstall --yes` leaves the kept config user-deletable, and uninstalling an already-removed service cleans leftover files WITHOUT elevation.
+**Installed with the Windows setup EXE?** Open **Settings → Apps → Installed apps → rathole-x (home) → Uninstall**, or launch **Uninstall rathole-x (home)** from Start. Verify the name and confirm. Save the displayed backup path. Other services are left alone. For a CLI installation, use `guide uninstall` or the commands below.
+
+Run these **only when needed** on the host you intend to change. `config remove` affects one forward; `service uninstall` removes a system service.
+
+```powershell
+.\rathole-x.exe service restart --name home
+.\rathole-x.exe config remove ssh --name home
+.\rathole-x.exe service uninstall --name home
+```
+
+**Uninstall always backs up the config to a private directory under the system temp directory, prints its path, and deletes the original.** If backup fails, uninstall stops before removing any services. `--all` backs up all registered service configs first and also removes their shared binary. To clean up an old config without a registration, explicitly use `service uninstall --name NAME` or `-c FILE`.
+
+- Temporary files can be cleared automatically. The backup contains real tokens and keys; move it to secure storage. To recover, reinstall the same role and use `config import "PATH_TO_BACKUP" --name home` to import supported settings and forwards.
+- With `--json --yes`, read `result.backup_path` for one service, or `result.backups[].backup_path` with `--all`. A missing config produces `null` and does not block uninstall. `--yes` skips confirmation, not backup.
+- To upgrade, run `.\rathole-x.exe upgrade` **from the verified new binary**. It stops the installed services, replaces the shared binary and restarts them. It does not download a release.
+- Windows uses SCM with `LocalService` and a restricted service SID. Configs under `%ProgramData%\rathole-x` are readable by local users, but only administrators can edit them by default. `--allow-user-config` explicitly allows non-admin edits; use it only on a trusted host.
+- **Linux:** use the same commands with `sudo ./rathole-x` for service actions and protected edits, and `./rathole-x status relay` for inspection. The CLI detects systemd or OpenRC, installs the protected binary under `/usr/local/lib/rathole-x`, and runs it as the non-login `rathole-x` account. Managed configs live in `/etc/rathole-x`. See [Linux service design](docs/linux-service.md).
 
 ## Config schema versioning
 
@@ -107,7 +144,7 @@ The `version.toml` file (written by `service install`) stamps the **major versio
 
 ```text
 This config is managed by rathole-x v0 but this CLI is v1.
-Reinstall the service to upgrade: `rathole-x service uninstall --yes` then `rathole-x service install <server|client> --yes`.
+Reinstall the service to upgrade: `rathole-x service uninstall --name <NAME> --yes` then `rathole-x service install <server|client> --name <NAME> --yes`.
 ```
 
 Read-only commands (`status`, `config list`, `run`) and `install`/`uninstall` are never blocked by the stamp. Configs without a stamp (user-managed files) have no restriction.
@@ -124,7 +161,7 @@ docker run -d --name rathole-x -v rathole-x-conf:/etc/rathole-x --restart unless
 # The container starts empty and hibernates until a config exists. Bootstrap
 # the mounted volume atomically; this needs neither TOML editing nor an init:
 docker exec rathole-x rathole-x config set -c /etc/rathole-x/rathole-x.toml --client --remote-addr myserver.com:2333
-docker exec rathole-x rathole-x config add -c /etc/rathole-x/rathole-x.toml myssh --local-addr 172.17.0.1:22
+docker exec rathole-x rathole-x config add -c /etc/rathole-x/rathole-x.toml myssh --local-addr 172.17.0.1:22 --token "$RATHOLE_TOKEN"
 ```
 
 A ready-made [docker-compose.yml](examples/docker/docker-compose.yml) lives under `examples/docker/`. Client mode usually wants `network_mode: host` (or a `local` addr reachable from the container, like the docker bridge `172.17.0.1`); server mode can publish ports instead.
@@ -137,19 +174,35 @@ On Windows, `status` also queries an ACL-protected **local-only, read-only** nam
 
 ## CLI reference
 
-`config add|remove|list|set`, `status`, service lifecycle actions, and `upgrade` accept `--json`. JSON stdout is exactly one envelope: `{ "ok": true, "result": ... }` or `{ "ok": false, "error": { "message": ... } }`; progress and diagnostics stay off stdout. `config remove`, service install/uninstall, and upgrade require confirmation: use `--yes` for JSON or unattended invocation, otherwise they fail with an actionable error. The upstream positional `./rathole config.toml` form is **not supported** in this fork — run the daemon with `run -c CONFIG` (with no `-c`, the OS default path is used: Windows `%ProgramData%\rathole-x\rathole-x.toml`, Linux `/etc/rathole-x.toml`).
+Prefer explicit flags? This is an alternative for two existing services without an SSH forward. Supply the server token through a protected environment variable on the client. Command arguments can be visible to other processes; prefer `guide add ssh --name home` for a hidden prompt.
 
-- `run [-c CONFIG] [--server|--client]` — run exactly one daemon role. A dual-section config requires explicit `--server` or `--client`.
-- `config add [<NAME>] [--client SPEC]... [--server SPEC]... [--bind-addr A] [--local-addr A] [--token T] [--noise] [--noise-key K] [--type tcp|udp] [-c] [--name N] [--json] [--yes]` — first-class repeatable forwarding-service creation. Client specs use `name`, `local`, `token`, and `type`; set the one config-global remote first with `config set --client --remote-addr A`. Batch specs make one atomic write; interactive add accepts corrected field input.
-- `config remove <NAME> [-c | --name N] [--json] [--yes]` — remove a service after confirmation.
-- `config list [-c] [--name N] [--json]` — list services.
-- `config set <--client|--server> [global fields] [-c] [--name N] [--json]` — set global fields: `--remote-addr`, `--bind-addr`, `--default-token`, `--prefer-ipv6`, `--heartbeat-timeout`, `--retry-interval`, `--heartbeat-interval`, `--transport tcp|tls|noise|websocket`, `--noise`, `--noise-key`, `--trusted-root`, `--hostname`, `--pkcs12`, `--pkcs12-password`, `--ws-tls`, `--nodelay`, `--keepalive-secs`, `--keepalive-interval`, `--proxy`.
-- `status [-c] [--name N] [--json]` — print the service state plus the config tree; without `--name` every installed service is listed.
-- `genkey [--curve x25519|x448]` — generate a noise keypair.
-- `service install <server|client> --yes [-c] [--name N] [--allow-user-config]` — install a system service (exactly one role): creates a role skeleton config if missing, copies the binary next to the config, writes `uninstall-<N>.bat`, and registers a Windows SCM service (AutoStart) with UAC. `--name` defaults to "default". Runs after an interactive confirmation; `--yes` skips it (required in unattended/JSON invocations).
-- `service uninstall --yes [--name N] [-c] [--purge] [--all]` — uninstall the named service; `--all` removes every installed service and the shared binary while keeping configs, and `--all --purge` removes every config as well. `version.toml` is removed with the last service.
-- `service start|stop|restart [--name N | --all]` — drive the SCM state of installed services (UAC elevated when needed).
-- `upgrade --yes` — stop every service, replace the shared binary with the running one, start them again.
+```powershell
+# VPS: --yes generates a token when omitted
+.\rathole-x.exe config add ssh --name relay --bind-addr 0.0.0.0:2222 --type tcp --yes
+
+# Home PC: set the control address once per config
+.\rathole-x.exe config set --name home --remote-addr relay.example.com:2333
+.\rathole-x.exe config add ssh --name home --local-addr 127.0.0.1:22 --type tcp --token "$env:RATHOLE_TOKEN"
+```
+
+|Task|Command after `rathole-x`|
+|---|---|
+|List services / inspect one|`status` / `status home`|
+|List, add or remove forwards|`config list --name home` · `guide add --name home` · `guide remove --name home`|
+|Change connection settings|`config set --name home --retry-interval 5` · `config set --help`|
+|Import an older client config|`config import old-client.toml --name home` (updates supported settings, skips existing forward names)|
+|Run without installing|`guide add -c home.toml` then `run -c home.toml`; for a dual-role file choose `--server` or `--client`|
+|Batch or UDP examples|`help config add` (repeat `--server SPEC` or `--client SPEC` for one role)|
+|Noise encryption|`config set --name relay --noise` generates a new keypair; configure peers with `config set --name home --noise-key PUBLIC_KEY`. `genkey` prints keys without saving.|
+|Control a service|`service start --name home` · `service stop --name home` · `service restart --name home`|
+
+### Scripts and agents
+
+`--help` includes a deployment prompt. `status --help` includes a read-only diagnosis prompt. See the [agent skill](skills/rathole-x-config/SKILL.md) for an automated workflow.
+
+- `status`, `config` actions, public `service` actions and `upgrade` accept `--json`. Read one stdout object: `{"ok":true,"result":...}` or `{"ok":false,"error":{"message":...}}`. `status --json` separates `result.services` from `result.uninstalled_configs`; `status home --json` reports `result.service.installed`, `result.config` and `result.runtime` for one target.
+- Unattended or JSON calls to `service install`, `service uninstall`, `config remove` and `upgrade` require explicit `--yes`. `config add` never opens the wizard. For a single forward without a token, `--yes` or `--json` generates one. Pass the same `--token` to the peer securely. `config set` does not take `--yes`.
+- Config JSON may contain **unmasked tokens and private keys**. Prefer `status` for diagnostics and redact secrets before sharing any output.
 
 ---
 
@@ -233,10 +286,10 @@ The `rathole-x` binary is fully subcommand-based; running it bare prints the hel
 # permission at runtime and skips UAC. No policy file is stored.
 ./rathole-x service install server --yes --name relay --allow-user-config
 
-# Uninstall: version.toml is removed with the last service; the config file
-# is kept unless --purge is given.
+# Uninstall backs up each config in the system temp directory and removes the original.
+# Save the reported backup paths. The last service also removes version.toml.
 ./rathole-x service uninstall --yes --name relay
-./rathole-x service uninstall --yes --purge --name home-nas
+./rathole-x service uninstall --yes --name home-nas
 ```
 
 ## Quickstart
