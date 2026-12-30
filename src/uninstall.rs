@@ -122,8 +122,25 @@ fn backup_all(targets: &mut [Target<'_>], root: &Path) -> Result<()> {
     result
 }
 
-pub(crate) fn run(args: UninstallArgs) -> Result<Value> {
+pub(crate) fn run(mut args: UninstallArgs) -> Result<Value> {
     let installed = config_edit::list_installed_services()?;
+    if let Some(role) = args.setup_role {
+        platform::require_setup_privileges()?;
+        let (name, path) = config_edit::service_config_path(args.name.as_deref(), None)?;
+        // An old uninstaller must never turn into the CLI's explicit cleanup
+        // of an unrelated config left behind under the same name.
+        if !installed
+            .iter()
+            .any(|s| platform::same_name(&s.name, &name))
+        {
+            return Ok(json!({"backup_path": null}));
+        }
+        let service = config_edit::select_service(&installed, Some(&name))?;
+        if service.role.key() != role.key() || !platform::same_path(&service.config, &path) {
+            bail!("the current service does not match this installation; nothing was removed");
+        }
+        args.json = true; // Suppress console progress on the installer's path stream.
+    }
     let single;
     let mut targets: Vec<_> = if args.all {
         installed

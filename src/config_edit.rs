@@ -19,7 +19,7 @@ use crate::platform::InstalledService;
 
 mod setup;
 pub(crate) mod wizard;
-pub(crate) use setup::{install_configured, read_setup};
+pub(crate) use setup::{install_configured, read_setup, write_setup_result};
 
 const DEFAULT_SERVER_BIND_ADDR: &str = "0.0.0.0:2333";
 

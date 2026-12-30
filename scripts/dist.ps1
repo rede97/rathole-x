@@ -27,23 +27,25 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ('rathole-x-dist-' + [guid]::NewGu
 $null = New-Item -ItemType Directory -Path $stage
 try {
     $setup = Join-Path $stage 'rathole-x-debug-setup.exe'
+    $preview = Join-Path $stage 'rathole-x-preview.exe'
     $portable = Join-Path $stage 'rathole-x-debug.zip'
     & (Join-Path $packaging 'Portable.ps1') -CliPath $cli -OutputPath $portable | Out-Null
-    # Setup uses the .NET Framework compiler; run smoke in a separate process
-    # so loading the setup assembly does not leave the file locked.
+    # Build the admin package, then exercise non-elevating NSIS previews.
     $ps = @('-NoProfile', '-NonInteractive', '-STA', '-File')
     & $windowsPowerShell @ps (Join-Path $packaging 'Build.ps1') -CliPath $cli -OutputPath $setup | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Windows setup build failed.' }
+    & $windowsPowerShell @ps (Join-Path $packaging 'Build.ps1') -CliPath $cli -OutputPath $preview -UiPreview | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows preview build failed.' }
     & $windowsPowerShell @ps (Join-Path $packaging 'Smoke.ps1') -CliPath $cli -SetupPath $setup
     if ($LASTEXITCODE -ne 0) { throw 'Windows setup verification failed.' }
 
     $checksums = Join-Path $stage 'sha256sums.txt'
-    $lines = foreach ($path in $setup, $portable) {
+    $lines = foreach ($path in $setup, $preview, $portable) {
         '{0}  {1}' -f (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant(), [IO.Path]::GetFileName($path)
     }
     [IO.File]::WriteAllLines($checksums, $lines, [Text.Encoding]::ASCII)
     $null = [IO.Directory]::CreateDirectory($destination)
-    foreach ($path in $setup, $portable, $checksums) {
+    foreach ($path in $setup, $preview, $portable, $checksums) {
         $output = Join-Path $destination ([IO.Path]::GetFileName($path))
         [IO.File]::Copy($path, $output, $true)
         Write-Output $output

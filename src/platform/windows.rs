@@ -100,6 +100,8 @@ pub struct ServiceInstallOptions {
     /// Allow non-admin users to modify the config (ACL) and have the CLI
     /// write it without elevation. Permissions live in the file's ACL.
     pub allow_user_config: bool,
+    /// The setup success page promises a running service, not just an accepted start.
+    pub wait_for_start: bool,
 }
 
 /// The SCM service name for an installed rathole-x service.
@@ -884,6 +886,19 @@ pub fn install(opts: &ServiceInstallOptions) -> Result<()> {
     }
 
     write_uninstall_bat(&installed_exe, &opts.config_path, &opts.name, opts.role);
+    if opts.wait_for_start {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = service.query_status()?.current_state;
+            match state {
+                ServiceState::Running => break,
+                ServiceState::StartPending if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                _ => bail!("service '{service_name}' is installed but not running ({state:?}); check its status"),
+            }
+        }
+    }
 
     info!(
         "service '{}' installed and started (binary: {}, config: {})",
@@ -1345,6 +1360,7 @@ pub fn install_service(
         role,
         config_path: config_path.to_path_buf(),
         allow_user_config: args.allow_user_config,
+        wait_for_start: args.setup_stdin,
     })?;
     ui_println!(Success, "Service '{}' installed and started.", service_name);
     ui_println!(Example, "Inspect: rathole-x status {name}");

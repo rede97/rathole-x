@@ -140,12 +140,22 @@ pub fn is_json_mode() -> bool {
 }
 
 pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()> {
+    let setup = match args.command.as_ref() {
+        Some(Commands::Service {
+            cmd: cli::ServiceCmd::Install(i),
+        }) => i.setup_stdin,
+        Some(Commands::Service {
+            cmd: cli::ServiceCmd::Uninstall(u),
+        }) => u.setup_role.is_some(),
+        _ => false,
+    };
     let json_mode = args
         .command
         .as_ref()
         .map(command_requests_json)
         .unwrap_or(false);
-    if json_mode {
+    if json_mode || setup {
+        // Both machine-readable streams reserve stdout for a single response.
         std::env::set_var("RATHOLE_X_JSON_MODE", "1");
         std::env::remove_var("RATHOLE_X_JSON_RELAYED");
     }
@@ -156,10 +166,12 @@ pub async fn run(args: Cli, shutdown_rx: broadcast::Receiver<bool>) -> Result<()
         )),
     };
     let relayed = json_mode && std::env::var_os("RATHOLE_X_JSON_RELAYED").is_some();
-    if json_mode {
+    if json_mode || setup {
         std::env::remove_var("RATHOLE_X_JSON_MODE");
         std::env::remove_var("RATHOLE_X_JSON_RELAYED");
-        if !relayed {
+        if setup {
+            config_edit::write_setup_result(&result)?;
+        } else if !relayed {
             match &result {
                 Ok(result) => println!("{}", json_success_envelope(result)),
                 Err(error) => println!("{}", json_failure_envelope(error)),

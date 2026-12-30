@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - 'packaging/windows/**'
+      - 'scripts/dist.ps1'
       - '.github/workflows/installer.yml'
       - '.github/workflows/release.yml'
       - 'src/cli.rs'
@@ -53,9 +54,14 @@ jobs:
       - name: Package and verify portable CLI and guide
         if: ${{ !inputs.reuse_release }}
         run: ./packaging/windows/Portable.ps1 -CliPath target/release/rathole-x.exe -OutputPath rathole-x-${{ matrix.target }}.zip
-      - name: Package setup and embedded uninstaller
+      - name: Cache pinned NSIS compiler archive
+        uses: actions/cache@v4
+        with:
+          path: target/tools/nsis-*.zip
+          key: nsis-${{ hashFiles('packaging/windows/Build.ps1') }}
+      - name: Package native NSIS setup and uninstaller
         run: ./packaging/windows/Build.ps1 -CliPath target/release/rathole-x.exe -OutputPath rathole-x-${{ matrix.target }}-setup.exe
-      - name: Check packaged payload and localized forms
+      - name: Verify embedded CLI and localized NSIS dialogs
         run: ./packaging/windows/Smoke.ps1 -SetupPath rathole-x-${{ matrix.target }}-setup.exe -CliPath target/release/rathole-x.exe
       - name: Install two services, verify forwarding and uninstall independently
         if: matrix.target == 'x86_64-pc-windows-msvc'

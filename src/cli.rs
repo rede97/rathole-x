@@ -504,9 +504,9 @@ pub struct InstallArgs {
     #[clap(long)]
     pub allow_user_config: bool,
 
-    /// One-shot setup sources, never a token in argv. Neither accepts an arbitrary file.
-    #[clap(long, hide = true, requires_all = &["json", "yes", "name"],
-        conflicts_with_all = &["config", "allow-user-config", "setup-pipe"])]
+    /// The Windows installer passes one forward through an anonymous pipe.
+    #[clap(long, hide = true, requires_all = &["yes", "name"],
+        conflicts_with_all = &["config", "allow-user-config", "setup-pipe", "json"])]
     pub setup_stdin: bool,
 
     #[clap(long, hide = true, requires_all = &["yes", "name"],
@@ -576,6 +576,11 @@ pub struct UninstallArgs {
     #[clap(help = "Confirm uninstall and original config deletion; never skips backup")]
     #[clap(long)]
     pub yes: bool,
+
+    /// Only remove the registration owned by the graphical installer.
+    #[clap(long, hide = true, arg_enum, requires_all = &["yes", "name"],
+        conflicts_with_all = &["config", "all", "json"])]
+    pub setup_role: Option<RoleArg>,
 }
 
 #[derive(ArgEnum, Clone, Copy, Debug, PartialEq, Eq)]

@@ -20,7 +20,13 @@ With stable Rust (MSVC) and Windows PowerShell 5.1 installed, run from the repos
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dist.ps1
 ```
 
-This builds a local Debug kit in `dist\windows-debug` (or pass `-OutputDirectory PATH`). It verifies the embedded CLI, both setup languages and the portable ZIP without installing a service. Open `rathole-x-debug-setup.exe` for graphical setup, or extract `rathole-x-debug.zip` and double-click `guide.cmd`. Compare file hashes against `sha256sums.txt` after copying the kit.
+The first build downloads the [NSIS 3.13](https://nsis.sourceforge.io/Download) compiler ZIP, checks its SHA-256 digest and caches it under `target\tools`. For an offline build, set `$env:NSISDIR` to a local Unicode NSIS 3 installation. No extra NSIS plug-ins are required.
+
+The local Debug kit goes to `dist\windows-debug` (or pass `-OutputDirectory PATH`). The build checks the CLI payload, both UI languages and the portable ZIP without installing a service. Compare the files with `sha256sums.txt` after copying the kit. End users need neither NSIS nor PowerShell nor .NET to run setup.
+
+- `rathole-x-preview.exe` lets you try all three steps without UAC. Use a test token. Finishing closes the preview without installing a service or writing a config.
+- `rathole-x-debug-setup.exe` is the installer. Choose the host role and tunnel address, configure the forward and token, then review the details. Back preserves your edits. Only **Install** applies them.
+- Extract `rathole-x-debug.zip` and double-click `guide.cmd` for the terminal guide.
 
 For a release build, run **Windows installer** in GitHub Actions to get x64 artifacts. The `v*` tag workflow packages the tested Windows CLI for x86, x64 and ARM64 and publishes the setup programs and ZIPs.
 
