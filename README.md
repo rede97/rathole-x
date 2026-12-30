@@ -2,7 +2,9 @@
 
 **English** · [简体中文](README-zh.md) · [All releases](https://github.com/rede97/rathole-x/releases/latest) · [Build from source](docs/build-guide.md)
 
-Reach TCP or UDP services on a private network through a public server, without forwarding ports on your home router. `rathole-x` keeps the [rathole](https://github.com/rapiz1/rathole) wire protocol and adds a graphical installer, system service management and live connection status.
+**rathole-x is an easy-to-deploy fork of [rathole](https://github.com/rapiz1/rathole).** Use the three-step Windows installer or the interactive Linux guide to create a system service, enable startup at boot and add your first port forward. **No hand-written TOML required.**
+
+Reach TCP or UDP services at home or in the office through a public server, without forwarding ports on your router. rathole-x keeps the upstream wire protocol. Once deployed, you can [check live connections](#check-services-and-troubleshoot-connections) and [add or remove forwards](#manage-forwards-and-uninstall) without reinstalling.
 
 ## Windows quick installer
 
@@ -10,7 +12,7 @@ Reach TCP or UDP services on a private network through a public server, without 
 
 Other options: [Windows ARM64](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-aarch64-pc-windows-msvc-setup.exe) · [32-bit Windows](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-i686-pc-windows-msvc-setup.exe) · [Portable x64 ZIP](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc.zip) · [Linux instructions](#linux-and-portable-windows)
 
-Starting with **v0.5.11**, double-click the file ending in `-setup.exe` and approve the Windows administrator prompt (UAC). The wizard creates a system service and its first forward. **No extraction, command line or manual TOML editing required.** Setup and uninstall use Chinese on a Chinese Windows display and English otherwise.
+Starting with **v0.5.11**, download the file ending in `-setup.exe`, double-click it and approve the Windows administrator prompt (UAC). **No extraction or command line required.** Setup and uninstall use Chinese on a Chinese Windows display and English otherwise.
 
 - **Already have a public server?** Install only on the private PC. Choose **Client** and ask the server administrator for the tunnel address, forward name, protocol and shared token.
 - **Starting from scratch?** Set up the public server first, copy its token, then set up the private client. For a Linux VPS, start with the [Linux guide](#linux-and-portable-windows).

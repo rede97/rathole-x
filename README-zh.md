@@ -2,7 +2,9 @@
 
 [English](README.md) · **简体中文** · [所有版本](https://github.com/rede97/rathole-x/releases/latest) · [从源码构建](docs/build-guide.md)
 
-把家里或办公室的 TCP / UDP 服务转发到公网服务器，内网路由器无需设置端口映射。`rathole-x` 基于 [rathole](https://github.com/rapiz1/rathole)，保留上游通信协议，增加了图形安装、系统服务管理和实时连接查询。
+**rathole-x 是 [rathole](https://github.com/rapiz1/rathole) 的部署友好版。** Windows 用三步图形安装器，Linux 用交互式向导。一次配置就能安装系统服务、设置开机自启并添加第一条端口转发，**无需手写 TOML**。
+
+通过一台公网服务器，就能从外网访问家里或办公室的 TCP / UDP 服务，无需在内网路由器上设置端口映射。rathole-x 保持与上游 rathole 的通信协议兼容，后续可直接[查看连接状态](#查看服务与排查连接)或[增删转发](#管理转发与卸载)，不用重装。
 
 ## Windows 快速安装器
 
@@ -10,7 +12,7 @@
 
 其他选择：[Windows ARM64](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-aarch64-pc-windows-msvc-setup.exe) · [Windows 32 位](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-i686-pc-windows-msvc-setup.exe) · [x64 便携 ZIP](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc.zip) · [Linux 安装方式](#linux-与便携版)
 
-从 **v0.5.11** 开始，双击 `-setup.exe` 结尾的文件并同意 Windows 管理员授权（UAC），就能在一个向导里创建系统服务和第一条转发。**不用解压、打开命令行或手写 TOML**。安装和卸载界面跟随 Windows 显示语言，中文系统显示中文，其余显示英文。
+从 **v0.5.11** 开始，下载文件名以 `-setup.exe` 结尾的安装包，双击并同意 Windows 管理员授权（UAC）即可开始。**不用解压，也不用打开命令行。** 安装和卸载界面跟随 Windows 显示语言，中文系统显示中文，其余显示英文。
 
 - **已有公网服务端？** 只在内网电脑安装，选择「客户端」。向服务端管理员索取隧道地址、转发名、协议和共享令牌。
 - **两端都是新机器？** 先在公网机安装服务端，复制令牌，再在内网电脑安装客户端。公网机是 Linux 时，先用下方的 [Linux 向导](#linux-与便携版)。
