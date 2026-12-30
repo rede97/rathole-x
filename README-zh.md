@@ -1,141 +1,123 @@
-# rathole
+# rathole-x
 
-![rathole-logo](./docs/img/rathole-logo.png)
+[English](README.md) · **简体中文** · [所有版本](https://github.com/rede97/rathole-x/releases/latest) · [从源码构建](docs/build-guide.md)
 
-[![GitHub stars](https://img.shields.io/github/stars/rapiz1/rathole)](https://github.com/rapiz1/rathole/stargazers)
-[![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/rapiz1/rathole)](https://github.com/rapiz1/rathole/releases)
-![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/rapiz1/rathole/rust.yml?branch=main)
-[![GitHub all releases](https://img.shields.io/github/downloads/rapiz1/rathole/total)](https://github.com/rapiz1/rathole/releases)
-[![Docker Pulls](https://img.shields.io/docker/pulls/rapiz1/rathole)](https://hub.docker.com/r/rapiz1/rathole)
+把家里或办公室的 TCP / UDP 服务转发到公网服务器，内网路由器无需设置端口映射。`rathole-x` 基于 [rathole](https://github.com/rapiz1/rathole)，保留上游通信协议，增加了图形安装、系统服务管理和实时连接查询。
 
-[English](README.md) | [简体中文](README-zh.md)
+## Windows 快速安装器
 
-安全、稳定、高性能的内网穿透工具，用 Rust 语言编写
+**[下载 Windows x64 快速安装器（推荐，适用于大多数电脑）](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc-setup.exe)**
 
-rathole，类似于 [frp](https://github.com/fatedier/frp) 和 [ngrok](https://github.com/inconshreveable/ngrok)，可以让 NAT 后的设备上的服务通过具有公网 IP 的服务器暴露在公网上。
+其他选择：[Windows ARM64](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-aarch64-pc-windows-msvc-setup.exe) · [Windows 32 位](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-i686-pc-windows-msvc-setup.exe) · [x64 便携 ZIP](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc.zip) · [Linux 安装方式](#linux-与便携版)
 
-# rathole-x (fork)
+从 **v0.5.11** 开始，双击 `-setup.exe` 结尾的文件并同意 Windows 管理员授权（UAC），就能在一个向导里创建系统服务和第一条转发。**不用解压、打开命令行或手写 TOML**。安装和卸载界面跟随 Windows 显示语言，中文系统显示中文，其余显示英文。
 
-[下载 Windows / Linux 版 rathole-x](https://github.com/rede97/rathole-x/releases/latest) · [从源码构建](docs/build-guide.md) · [English](README.md#rathole-x-fork)
+- **已有公网服务端？** 只在内网电脑安装，选择「客户端」。向服务端管理员索取隧道地址、转发名、协议和共享令牌。
+- **两端都是新机器？** 先在公网机安装服务端，复制令牌，再在内网电脑安装客户端。公网机是 Linux 时，先用下方的 [Linux 向导](#linux-与便携版)。
+- **本机已装好服务，只想增加端口？** 跳过安装，直接[管理转发](#管理转发与卸载)。快速安装器不会覆盖同名服务或配置。
 
-`rathole-x` 与[上游 rathole](https://github.com/rapiz1/rathole) 的线协议兼容，增加了系统服务、交互式配置和实时状态查询。下面的命令使用 **`rathole-x`**，不是上游的 `rathole`，无需手写 TOML。
+### 三步示例：从外网连接家里的 SSH
 
-## 架构：从外网访问家里的 SSH
+假设家里的电脑已运行 SSH，监听 `127.0.0.1:22`。希望通过公网 VPS 的 `2222` 端口访问它。把 `relay.example.com` 换成 **VPS 的真实公网 IP 或域名**。
 
-假设家里的电脑位于 NAT 后面，本机已能通过 `127.0.0.1:22` 访问 SSH。现在希望通过公网 VPS 的 `relay.example.com:2222` 连回家里。请把 `relay.example.com` 换成 VPS 的实际域名或 IP。
+|安装页面|公网 VPS（先装）|家庭电脑（后装）|
+|---|---|---|
+|**1 / 3 本机角色与连接**|选「服务端」，服务名填 `relay`|选「客户端」，服务名填 `home`|
+|隧道地址|隧道监听地址 `0.0.0.0:2333`|服务端地址 `relay.example.com:2333`|
+|**2 / 3 端口转发与令牌**|转发名 `ssh`，协议 `TCP`|转发名 `ssh`，协议 `TCP`|
+|转发地址|公网监听地址 `0.0.0.0:2222`|本地目标地址 `127.0.0.1:22`|
+|共享令牌|保留自动生成的令牌|粘贴服务端生成的**同一个**令牌|
+|**3 / 3 核对配置**|点「安装并启动」，关闭前点「复制令牌」|核对两处地址，点「安装并启动」|
+
+核对页不显示令牌明文，点「上一步」可以修改，已填内容会保留。安装成功后服务立即启动，今后随 Windows 自动启动。**服务名**只在本机使用，可以不同；**转发名、协议和令牌**必须两端一致。请通过安全渠道传递令牌。
+
+> `2333` 是客户端连接的隧道端口，`2222` 是 SSH 用户访问的公网入口。`0.0.0.0` 表示监听所有网卡，不能填作客户端的服务端地址。在 VPS 的安全组和防火墙中，只允许客户端访问 TCP 2333，只允许获准的用户访问 TCP 2222。隧道令牌不能代替 SSH 登录认证。
+
+在获准访问的另一台机器上测试，`username` 使用**家庭电脑**上的 SSH 账号：
+
+```sh
+ssh -p 2222 username@relay.example.com
+```
+
+### 连接是怎么建立的？
 
 ```mermaid
 flowchart LR
     User["SSH 访问者"] -->|"TCP 2222"| Relay
     subgraph Public["公网 VPS"]
-        Relay["relay · 服务端 server"]
+        Relay["relay · 服务端"]
         RelayConfig["relay.toml"] -.->|"热重载"| Relay
     end
     subgraph Private["NAT 后的家庭电脑"]
-        Home["home · 客户端 client"]
+        Home["home · 客户端"]
         HomeConfig["home.toml"] -.->|"热重载"| Home
         Home -->|"127.0.0.1:22"| SSH["本机 SSH 服务"]
     end
-    Home -.->|"主动连接控制端口 TCP 2333"| Relay
-    Relay <-->|"ssh 转发 · 隧道数据"| Home
+    Home -.->|"主动连接 TCP 2333"| Relay
+    Relay <-->|"ssh 转发数据"| Home
 ```
 
-家庭电脑主动连接 VPS，家里的路由器无需设置入站端口映射。VPS 防火墙的 **2333/TCP** 应允许客户端连接，**2222/TCP** 只向获准的 SSH 访问者开放。隧道 token **不能替代** SSH 登录认证。
+## Linux 与便携版
 
-|要选择的内容|公网 VPS|家庭电脑|
-|---|---|---|
-|本机系统服务名（`--name`）|`relay`|`home`|
-|进程角色，每个进程只能选一个|`server`，等待客户端连接|`client`，主动连接公网机|
-|控制地址（`config set`）|`--bind-addr 0.0.0.0:2333`|`--remote-addr relay.example.com:2333`|
-|转发条目（`config add`）|`ssh` → `--bind-addr 0.0.0.0:2222`|`ssh` → `--local-addr 127.0.0.1:22`|
+**Linux 公网机：** [下载 Linux x86_64 版](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-unknown-linux-musl.tar.gz)。在下载目录运行下面两条命令，按上表的「公网 VPS」列填写，令牌留空即可生成。其他架构请在 [Releases](https://github.com/rede97/rathole-x/releases/latest) 选择对应的 `.tar.gz`，替换文件名。
 
-一个系统服务对应一份配置，可以包含多条转发。**两端的转发名、`--type`（`tcp` 或 `udp`）和 token 必须一致**，系统服务名可以不同。`--transport` 控制整条隧道的传输方式，不是单条转发的协议。
+```sh
+tar -xzf rathole-x-x86_64-unknown-linux-musl.tar.gz
+sudo ./rathole-x guide install
+```
 
-## 快速上手（Windows）
+Linux 自动识别 systemd 或 OpenRC，服务以非登录账号 `rathole-x` 运行，配置保存在 `/etc/rathole-x`。管理服务和修改受保护的配置需要 `sudo`，查询用 `./rathole-x status relay` 即可。[Linux 服务说明](docs/linux-service.md)
 
-### 1. 选择图形安装包或终端向导
+**Windows 便携版：** 完整解压 ZIP，双击 `guide.cmd` 打开英文菜单，或在解压目录运行 `.\rathole-x.exe guide`。终端向导在核对并确认后才按需请求 UAC。只想临时运行、不注册系统服务时，用 `guide add -c home.toml` 创建独立配置，再用 `run -c home.toml` 前台运行。
 
-**Windows 安装包：** 大部分电脑从 [Releases](https://github.com/rede97/rathole-x/releases/latest) 下载 `rathole-x-x86_64-pc-windows-msvc-setup.exe`。Windows on ARM 选 `aarch64`，32 位系统选 `i686`。双击并同意 UAC。安装和卸载窗口跟随 Windows 显示语言，中文系统显示中文，其余显示英文。每次安装一个自动启动的服务和第一条转发，不覆盖同名服务或配置。
+## 查看服务与排查连接
 
-**便携 ZIP：** 完整解压后双击 `guide.cmd`，即可打开英文向导。操作结束后窗口会保留，方便复制生成的令牌或备份路径。也可在 `rathole-x.exe` 所在目录打开 PowerShell，运行 `.\rathole-x.exe guide` 选择操作，或用 `.\rathole-x.exe guide install` 直接安装。核对摘要并确认后才按需请求 UAC。Linux 使用 `sudo ./rathole-x guide install`。
-
-### 2. 两端各填写一个服务
-
-|填写项|公网机（VPS）|内网机（家庭电脑）|
-|---|---|---|
-|服务名 / 本机角色|`relay` / 服务端 Server|`home` / 客户端 Client|
-|隧道监听地址 / 服务端地址|`0.0.0.0:2333`|换成真实公网地址，如 `relay.example.com:2333`|
-|转发名 / 协议|`ssh` / TCP|`ssh` / TCP|
-|公网监听入口 / 本地目标|`0.0.0.0:2222`|`127.0.0.1:22`|
-|令牌 token|使用自动生成的令牌（终端留空即生成）。|安全地粘贴服务端的**同一个**令牌。|
-
-先配置公网机，关闭窗口前复制令牌。两端分别点一次「安装并启动」。防火墙允许客户端连接 TCP 2333，TCP 2222 只向获准访问的人开放。后续添加端口不需要重复安装服务。
-
-已有服务时，在 ZIP 解压目录或安装后的程序目录（通常为 `%ProgramData%\rathole-x`）执行：
+在安装后的电脑打开 PowerShell。以下查询不需要管理员权限，图形安装用户也不用另外下载 ZIP。
 
 ```powershell
+cd "$env:ProgramData\rathole-x"
 .\rathole-x.exe status
-.\rathole-x.exe guide add --name home
-.\rathole-x.exe guide status
-```
-
-`guide add` 自动识别角色，按需补问控制地址。添加多条时，下一条转发名留空即可核对；只加一条可直接用 `guide add ssh --name home`。确认保存后热重载，取消则不改文件。`guide add -c home.toml` 只编辑独立文件，不安装服务。自动化脚本请用 `config add` 明确传参。
-
-粘贴令牌时会立即显示掩码点，按退格键可逐字删除。要删除转发，运行 `guide remove --name home` 或 `guide remove -c home.toml`，选择转发名，核对协议和地址后确认。只删除选中的转发，保留配置文件和系统服务。按 Esc 或选择 **No** 取消。
-
-默认仅在终端中着色。`--color always` 强制开启，`--color never` 关闭，`--json` 始终无颜色。运行 `.\rathole-x.exe --help` 查看示例，或用 `.\rathole-x.exe help guide` 查看交互入口。
-
-### 3. 分别验证两端
-
-```powershell
-# 公网机：先看服务和连接状态，再只看配置中的转发
-.\rathole-x.exe status relay
-.\rathole-x.exe config list --name relay
-
-# 家庭电脑
 .\rathole-x.exe status home
-
-# 在获准访问的机器上，用家庭电脑的 SSH 账号测试
-ssh -p 2222 username@relay.example.com
+.\rathole-x.exe config list --name home
 ```
 
-`status home` 和 `status --name home` 等价。`status` 分开列出已注册的系统服务和未安装服务的配置文件。服务停止后仍属于已安装。`status -c home.toml` 按文件查看。这些查询都不需要管理员权限。
+`status` 列出本机所有系统服务，另列未注册的配置文件。`status home` 查看一个服务的进程、地址和连接状态，等同于 `status --name home`。`config list` 只看已配置的转发。查公网机时把 `home` 换成 `relay`。
 
-### 一个服务，一份同名配置
-
-`service install client --name my_thinkpad` 在 Windows 上使用 `%ProgramData%\rathole-x\my_thinkpad.toml`，在 Linux 上使用 `/etc/rathole-x/my_thinkpad.toml`。不再自动创建 `default.toml`。同一台机器上不同角色也不能共用服务名。`version.toml` 只是目录的版本标记，不是服务配置。
-
-- 安装必须指定 `--name`，也可以用 `-c C:\relays\my_thinkpad.toml` 从文件名推导服务名。两个参数同时给出时名称必须一致。请使用独立的服务目录。
-- 安装失败后重试，会复用已有的同名、同角色有效配置。成功卸载后，原文件会在备份后删除，重新安装将从新配置开始。
-- 旧的 `default.toml` 仍可以用 `status default` 查看。未安装的配置不会被自动选中、参与服务授权或成为 `--all` 的操作目标。需要单独修改时用 `-c` 指定文件。
-
-|看到什么|下一步检查什么|
+|看到什么|下一步|
 |---|---|
-|`Running` 但暂无转发条目|进程已启动；用 `guide add --name 服务名` 往对应服务里添加转发。|
-|服务端 `waiting`|检查客户端是否配置了同名转发、是否使用同一个 token。|
-|客户端 `retrying`|核对控制地址、2333 端口的防火墙规则、传输方式和凭据。|
-|已连接但 SSH 不通|检查家庭电脑本机的 SSH 服务，以及 VPS 对 2222 端口的访问限制。|
-|运行快照不可用|运行 `status home --json`，检查 `result.runtime_availability.reason` 和 `result.config.access`。|
+|`Running`|系统服务已运行。再看 `ssh` 条目的 `status: ok`，最后用实际 SSH 连接验证。|
+|服务端 `waiting`|还没有客户端连接。检查客户端是否启动、转发名、协议和令牌是否匹配。|
+|客户端 `retrying`|检查服务端域名或 IP、隧道端口 `2333`、防火墙、传输方式及凭据。|
+|已连接但 SSH 不通|先确认家庭电脑的 SSH 服务可用，再检查 VPS 的 `2222` 端口和安全组。|
+|没有运行快照|运行 `status home --json`，查看 `result.runtime_availability.reason` 和 `result.config.access`。|
 
-## 日常管理与卸载
+## 管理转发与卸载
 
-**用图形安装包安装的服务：** 打开「设置 → 应用 → 已安装的应用 → rathole-x (home) → 卸载」，也可在开始菜单启动「卸载 rathole-x (home)」。核对服务名并确认，保存窗口中显示的备份路径。其他服务不受影响。命令行安装的服务可用 `guide uninstall` 或下面的命令。
+**加减端口不用重装。** 每项系统服务只有一个角色、一份同名配置，但可以有多条转发。以下操作在上面的 PowerShell 目录中按需执行：
 
-以下命令**按需选择，不是安装步骤**。`config remove` 只删除一条转发；`service uninstall` 卸载整个系统服务。
+|想做什么|命令|
+|---|---|
+|给 `home` 添加转发|`.\rathole-x.exe guide add --name home`|
+|只移除一条转发，保留服务和配置文件|`.\rathole-x.exe guide remove --name home`|
+|重启整个服务，会短暂中断转发|`.\rathole-x.exe service restart --name home`|
 
-```powershell
-.\rathole-x.exe service restart --name home
-.\rathole-x.exe config remove ssh --name home
-.\rathole-x.exe service uninstall --name home
-```
+添加时可连续输入多条转发，下一条名称留空即可核对并保存。令牌输入显示掩码点。转发变更支持热重载；修改一端不会自动修改另一端。
 
-**卸载时固定先把配置备份到系统临时目录下的私有目录，显示备份路径，再卸载服务并删除原配置。** 备份失败则中止，不移除任何服务。`--all` 先备份所有已注册服务的配置，卸载后也会移除共享程序。清理旧版本留下的未注册配置时，可明确指定 `service uninstall --name 服务名` 或 `-c 文件路径`。
+**卸载图形安装的服务：** 打开「设置 → 应用 → 已安装的应用 → rathole-x (home) → 卸载」，也可以从开始菜单启动「卸载 rathole-x (home)」。核对服务名，确认后复制窗口显示的备份路径。命令行安装的服务使用 `.\rathole-x.exe guide uninstall`。
 
-- 临时目录可能被系统自动清理。备份包含真实 token 和密钥，请及时转存到安全位置。要恢复时，先安装同角色的服务，再用 `config import "备份文件路径" --name home` 导入支持的设置和转发条目。
-- 使用 `--json --yes` 时，单个服务读取 `result.backup_path`，批量卸载读取 `result.backups[].backup_path`。原配置已不存在时路径为 `null`，不阻止卸载。`--yes` 只跳过确认，不会跳过备份。
-- 升级时，先下载并核验新版本，再用**新版本的程序**执行 `.\rathole-x.exe upgrade`。它会停止已安装的服务、替换共享程序、重新启动服务，不会自动下载。
-- Windows 使用 SCM，以 `LocalService` 和受限服务 SID 运行。`%ProgramData%\rathole-x` 中的配置对本机用户可读，默认只有管理员能修改。`--allow-user-config` 允许普通用户修改配置，仅在可信主机上启用。
-- **Linux**：管理服务和修改受保护配置时改用 `sudo ./rathole-x`，查询可直接用 `./rathole-x status relay`。程序自动识别 systemd 或 OpenRC，将共享程序安装到 `/usr/local/lib/rathole-x`，以不可登录的 `rathole-x` 账号运行。托管配置在 `/etc/rathole-x`。详见 [Linux 服务设计](docs/linux-service.md)。
+> **卸载会删除原配置。** 如果配置存在，程序先将它备份到系统临时目录下的私有目录，备份失败则停止卸载。备份含真实令牌和密钥，请及时转存到安全位置。卸载 `home` 不会删除其他服务。
+
+<details>
+<summary>配置位置、升级、恢复与批量卸载</summary>
+
+- Windows 使用 `%ProgramData%\rathole-x\home.toml`，Linux 使用 `/etc/rathole-x/home.toml`。没有隐式 `default.toml`。`version.toml` 仅为版本标记。旧文件可用 `status -c FILE` 查看，未注册的文件不会自动成为操作目标。
+- 命令行 `service install client --name home` 可复用有效的同角色配置。也可用 `-c C:\relays\home.toml` 从文件名推导服务名；同时提供 `--name` 时必须匹配。请使用独立的服务目录。
+- Windows 服务以 `LocalService` 和受限服务 SID 运行。托管配置对本机用户可读，默认仅管理员可修改。`--allow-user-config` 仅适合可信主机。
+- 升级时从已核验的新版 ZIP 解压目录运行 `.\rathole-x.exe upgrade`。这会停止所有已安装服务、替换共享程序并重新启动，不会自动下载。
+- 恢复时用命令行重新安装同角色服务，再用 `config import "备份文件路径" --name home` 导入支持的设置和转发。导入会跳过已有同名转发。
+- `service uninstall --all` 会先备份所有已注册服务的配置，再卸载并移除共享程序。清理未注册配置时才明确指定 `service uninstall -c FILE`。`--yes` 跳过确认但不跳过备份；JSON 使用 `result.backup_path` 或 `result.backups[].backup_path`，无文件时为 `null`。
+
+</details>
 
 ## 配置版本兼容性
 
@@ -173,7 +155,9 @@ Windows 上，`status` 还会查询由规范化配置路径派生、受 ACL 保�
 
 ## 命令速查
 
-两端已有服务、尚未添加 SSH 转发时，也可以直接指定参数。客户端示例从受保护的环境变量读取服务端令牌。其他进程可能看到命令行参数，手动操作优先用 `guide add ssh --name home` 隐藏输入。
+运行 `.\rathole-x.exe --help` 查看示例，`.\rathole-x.exe help guide` 查看交互入口。终端默认自动着色；`--color always` 强制开启，`--color never` 关闭，`--json` 始终无颜色。
+
+以下是**不用安装器的替代操作**，仅适用于两端已有服务、尚未添加 `ssh` 转发的情况。将服务端生成的令牌安全传给客户端，在客户端设置环境变量 `RATHOLE_TOKEN`。其他进程可能看到命令行参数，手动操作优先用 `guide add ssh --name home` 隐藏输入。
 
 ```powershell
 # 公网机：--yes 在未传 token 时自动生成
@@ -205,9 +189,14 @@ Windows 上，`status` 还会查询由规范化配置路径派生、受 ACL 保�
 
 ---
 
-> 以下是以前的 README(原版 rathole 文档)
+<details>
+<summary>上游 rathole 参考文档（旧命令和手写 TOML 示例，不是 rathole-x 安装步骤）</summary>
 
----
+## rathole
+
+![rathole-logo](./docs/img/rathole-logo.png)
+
+以下内容来自[上游 rathole](https://github.com/rapiz1/rathole)，保留供查阅原始配置格式和性能测试。安装本项目请使用上方的 [Windows 快速安装器](#windows-快速安装器) 或 [Linux 向导](#linux-与便携版)。
 
 <!-- TOC -->
 
@@ -219,7 +208,7 @@ Windows 上，`status` 还会查询由规范化配置路径派生、受 ACL 保�
     - [Tuning](#tuning)
   - [Benchmark](#benchmark)
   - [Development Status](#development-status)
-- [rathole-x (fork)](#rathole-x-fork)
+- [rathole-x](#rathole-x)
 
 <!-- /TOC -->
 
@@ -413,3 +402,5 @@ rathole 的延迟与 [frp](https://github.com/fatedier/frp) 相近，在高并�
 - [ ] 用于配置的 HTTP APIs
 
 [Out of Scope](./docs/out-of-scope.md) 列举了没有计划开发的特性并说明了原因。
+
+</details>

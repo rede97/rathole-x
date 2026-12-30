@@ -1,29 +1,45 @@
-# rathole
+# rathole-x
 
-![rathole-logo](./docs/img/rathole-logo.png)
+**English** · [简体中文](README-zh.md) · [All releases](https://github.com/rede97/rathole-x/releases/latest) · [Build from source](docs/build-guide.md)
 
-[![GitHub stars](https://img.shields.io/github/stars/rapiz1/rathole)](https://github.com/rapiz1/rathole/stargazers)
-[![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/rapiz1/rathole)](https://github.com/rapiz1/rathole/releases)
-![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/rapiz1/rathole/rust.yml?branch=main)
-[![GitHub all releases](https://img.shields.io/github/downloads/rapiz1/rathole/total)](https://github.com/rapiz1/rathole/releases)
-[![Docker Pulls](https://img.shields.io/docker/pulls/rapiz1/rathole)](https://hub.docker.com/r/rapiz1/rathole)
-[![Join the chat at https://gitter.im/rapiz1/rathole](https://badges.gitter.im/rapiz1/rathole.svg)](https://gitter.im/rapiz1/rathole?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
+Reach TCP or UDP services on a private network through a public server, without forwarding ports on your home router. `rathole-x` keeps the [rathole](https://github.com/rapiz1/rathole) wire protocol and adds a graphical installer, system service management and live connection status.
 
-[English](README.md) | [简体中文](README-zh.md)
+## Windows quick installer
 
-A secure, stable and high-performance reverse proxy for NAT traversal, written in Rust
+**[Download the Windows x64 installer (recommended for most PCs)](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc-setup.exe)**
 
-rathole, like [frp](https://github.com/fatedier/frp) and [ngrok](https://github.com/inconshreveable/ngrok), can help to expose the service on the device behind the NAT to the Internet, via a server with a public IP.
+Other options: [Windows ARM64](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-aarch64-pc-windows-msvc-setup.exe) · [32-bit Windows](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-i686-pc-windows-msvc-setup.exe) · [Portable x64 ZIP](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-pc-windows-msvc.zip) · [Linux instructions](#linux-and-portable-windows)
 
-# rathole-x (fork)
+Starting with **v0.5.11**, double-click the file ending in `-setup.exe` and approve the Windows administrator prompt (UAC). The wizard creates a system service and its first forward. **No extraction, command line or manual TOML editing required.** Setup and uninstall use Chinese on a Chinese Windows display and English otherwise.
 
-[Download rathole-x for Windows or Linux](https://github.com/rede97/rathole-x/releases/latest) · [Build from source](docs/build-guide.md) · [简体中文](README-zh.md#rathole-x-fork)
+- **Already have a public server?** Install only on the private PC. Choose **Client** and ask the server administrator for the tunnel address, forward name, protocol and shared token.
+- **Starting from scratch?** Set up the public server first, copy its token, then set up the private client. For a Linux VPS, start with the [Linux guide](#linux-and-portable-windows).
+- **Already running a service on this PC?** [Add another forward](#manage-forwards-and-uninstall) instead of reinstalling. Setup won't overwrite an existing service or config.
 
-`rathole-x` keeps [rathole](https://github.com/rapiz1/rathole)'s wire protocol and adds a CLI for installing services, managing forwards and checking live connections. Use **`rathole-x`**, not the upstream `rathole` binary, for the commands below. No hand-written TOML is needed.
+### Three steps to reach a home SSH server
 
-## Architecture: reach a private SSH server
+Suppose SSH is already listening on `127.0.0.1:22` on your home PC. You want to reach it through port `2222` on a public VPS. Replace `relay.example.com` with **the VPS's actual public IP or hostname**.
 
-Suppose SSH already works at `127.0.0.1:22` on a home PC behind NAT. You want to reach it at `relay.example.com:2222` through a public VPS. Replace `relay.example.com` with the real address of your VPS.
+|Wizard page|Public VPS (first)|Home PC (second)|
+|---|---|---|
+|**1 / 3 This PC and the tunnel**|Choose **Server**, name the service `relay`|Choose **Client**, name the service `home`|
+|Tunnel address|Tunnel listener: `0.0.0.0:2333`|Server address: `relay.example.com:2333`|
+|**2 / 3 Forward a port**|Name: `ssh`, protocol: `TCP`|Name: `ssh`, protocol: `TCP`|
+|Forward address|Public listener: `0.0.0.0:2222`|Local target: `127.0.0.1:22`|
+|Shared token|Keep the generated token|Paste the **same token** from the server|
+|**3 / 3 Review your settings**|Click **Install**, then **Copy token** before closing|Check both addresses and click **Install**|
+
+The review page hides the token. **Back** preserves your edits. The service starts immediately and at every Windows startup. **Service names** are local and can differ. **Forward name, protocol and token** must match on both hosts. Transfer the token securely.
+
+> The client connects to the tunnel on `2333`. SSH users connect to `2222`. `0.0.0.0` listens on every interface; never enter it as the client's server address. In the VPS security group and firewall, allow TCP 2333 from the client and TCP 2222 only from authorized SSH users. The tunnel token does not replace SSH authentication.
+
+Test from an authorized machine using an SSH account on the **home PC**:
+
+```sh
+ssh -p 2222 username@relay.example.com
+```
+
+### How the connection works
 
 ```mermaid
 flowchart LR
@@ -37,106 +53,71 @@ flowchart LR
         HomeConfig["home.toml"] -.->|"hot reload"| Home
         Home -->|"127.0.0.1:22"| SSH["SSH server"]
     end
-    Home -.->|"Opens control connection to TCP 2333"| Relay
+    Home -.->|"Opens connection to TCP 2333"| Relay
     Relay <-->|"ssh forward · tunnel data"| Home
 ```
 
-The home PC initiates the tunnel. No inbound port mapping is needed on its router. On the VPS, allow **2333/TCP** from the client and **2222/TCP** from authorized SSH users only. The tunnel token does **not** replace SSH authentication.
+## Linux and portable Windows
 
-|What you choose|Public VPS|Home PC|
-|---|---|---|
-|Local system service (`--name`)|`relay`|`home`|
-|Role, one per process|`server` listens for clients|`client` connects out|
-|Control address (`config set`)|`--bind-addr 0.0.0.0:2333`|`--remote-addr relay.example.com:2333`|
-|Forward (`config add`)|`ssh` → `--bind-addr 0.0.0.0:2222`|`ssh` → `--local-addr 127.0.0.1:22`|
+**Linux VPS:** [Download the Linux x86_64 archive](https://github.com/rede97/rathole-x/releases/latest/download/rathole-x-x86_64-unknown-linux-musl.tar.gz). Run these commands from the download directory. Use the public VPS column above and leave the token blank to generate one. For other CPUs, choose the matching `.tar.gz` from [Releases](https://github.com/rede97/rathole-x/releases/latest) and substitute its filename.
 
-One service owns one config and can carry multiple forwards. **Match the forward name, `--type` (`tcp` or `udp`) and token on both hosts.** The system service names can differ. `--transport` is a separate setting for the whole tunnel, not a forward's protocol.
+```sh
+tar -xzf rathole-x-x86_64-unknown-linux-musl.tar.gz
+sudo ./rathole-x guide install
+```
 
-## Quick start (Windows)
+The guide detects systemd or OpenRC. Services run under the non-login `rathole-x` account with configs in `/etc/rathole-x`. Use `sudo` for service actions and protected changes, but not for `./rathole-x status relay`. See [Linux service management](docs/linux-service.md).
 
-### 1. Choose the installer or terminal guide
+**Portable Windows ZIP:** extract the whole archive, then double-click `guide.cmd` or run `.\rathole-x.exe guide` in its directory. The terminal guide is in English and requests UAC only after review. To run without installing a service, create a standalone config with `guide add -c home.toml`, then run `run -c home.toml` in the foreground.
 
-**Windows installer:** download `rathole-x-x86_64-pc-windows-msvc-setup.exe` from [Releases](https://github.com/rede97/rathole-x/releases/latest) for most PCs. Choose `aarch64` for Windows on ARM or `i686` for 32-bit Windows. Open it and approve UAC. Setup uses Chinese on a Chinese Windows display and English otherwise. It installs one automatic service with its first forward. It won't replace an existing service or config.
+## Check services and troubleshoot connections
 
-**Portable ZIP:** extract the whole archive, then double-click `guide.cmd` to open the English menu. The window stays open so you can copy a generated token or backup path. Alternatively, open PowerShell beside `rathole-x.exe` and run `.\rathole-x.exe guide` or `.\rathole-x.exe guide install` for setup. Windows requests UAC only after you review and confirm the changes. On Linux use `sudo ./rathole-x guide install`.
-
-### 2. Fill in one service on each host
-
-|Field|Public server (VPS)|Private client (home PC)|
-|---|---|---|
-|Service name / role|`relay` / Server|`home` / Client|
-|Tunnel listener / server address|`0.0.0.0:2333`|Your real VPS address, e.g. `relay.example.com:2333`|
-|Forward name / protocol|`ssh` / TCP|`ssh` / TCP|
-|Published address / local target|`0.0.0.0:2222`|`127.0.0.1:22`|
-|Token|Keep the generated token (blank in the terminal generates one).|Paste the **same** token securely.|
-
-Finish the public host first. Copy the generated token before closing the window. Use **Install and start** once on each machine. Allow the client to reach TCP 2333 and restrict TCP 2222 to authorized users in the firewall. Do not install a second service to add another port.
-
-For an existing service, run these commands from the ZIP directory or the installed CLI directory (normally `%ProgramData%\rathole-x`):
+Open PowerShell on the installed PC. You don't need administrator rights or a separate ZIP download for these checks.
 
 ```powershell
+cd "$env:ProgramData\rathole-x"
 .\rathole-x.exe status
-.\rathole-x.exe guide add --name home
-.\rathole-x.exe guide status
-```
-
-`guide add` prompts for missing connection settings. Leave the next forward name empty to review a batch, or use `guide add ssh --name home` for one entry. Changes hot-reload. Cancel at review to discard everything. `guide add -c home.toml` edits a standalone file without installing a service. For scripts, use `config add` with explicit flags instead.
-
-When you paste a token, dots appear immediately. Backspace removes the last character. To remove a forward, run `guide remove --name home` or `guide remove -c home.toml`. Pick a name, check the protocol and address, then confirm. This keeps the config file and service. Esc or **No** cancels.
-
-Colors follow the output terminal by default. `--color always` forces color, `--color never` disables it, and `--json` is always plain. Run `.\rathole-x.exe --help` for examples or `.\rathole-x.exe help guide` for interactive tasks.
-
-### 3. Verify from each side
-
-```powershell
-# On the VPS: inspect the service, then list just the configured forwards
-.\rathole-x.exe status relay
-.\rathole-x.exe config list --name relay
-
-# On the home PC
 .\rathole-x.exe status home
-
-# From an allowed SSH client: use the home PC's account
-ssh -p 2222 username@relay.example.com
+.\rathole-x.exe config list --name home
 ```
 
-`status home` and `status --name home` are equivalent. `status` lists registered services separately from configuration files without a service. A stopped service is still installed. `status -c home.toml` inspects a specific file. No administrator rights are required.
-
-### One service, one named config
-
-`service install client --name my_thinkpad` uses `%ProgramData%\rathole-x\my_thinkpad.toml` on Windows or `/etc/rathole-x/my_thinkpad.toml` on Linux. There is no implicit `default.toml`. Choose a unique name per host, including across roles. `version.toml` is directory metadata, not a service.
-
-- `--name` is required unless `-c` supplies a path like `C:\relays\my_thinkpad.toml`. If both are given, the names must match. Use a dedicated service directory.
-- Retrying a failed install reuses an existing valid config of the same role. A successful uninstall removes the original after backing it up, so a fresh install starts with a new config.
-- A retained `default.toml` can still be inspected with `status default`. It is never automatically selected for edits, granted service permissions or targeted by `--all`. Use `-c` to edit a file that has no registered service.
+`status` lists local services separately from unregistered config files. `status home` (or `status --name home`) shows one service's process, addresses and connections. `config list` shows configured forwards only. Replace `home` with `relay` on the public host.
 
 |What you see|What to check|
 |---|---|
-|`Running` but no forwards|The process is up. Add a forward to the right service with `guide add --name NAME`.|
-|Server `waiting`|Check that the client has a forward with the same name and token.|
-|Client `retrying`|Check the control address, firewall on 2333, transport and credentials.|
-|Connected, but SSH fails|Test local SSH on the home PC and check the VPS firewall on 2222.|
+|`Running`|The process is up. Look for `status: ok` on the `ssh` forward, then test an actual SSH connection.|
+|Server `waiting`|No client has connected yet. Check that the client is running and that the forward name, protocol and token match.|
+|Client `retrying`|Check the server address, tunnel port `2333`, firewall rules, transport and credentials.|
+|Connected, but SSH fails|Test SSH locally on the home PC, then check the VPS firewall and security group for port `2222`.|
 |No runtime snapshot|Run `status home --json` and inspect `result.runtime_availability.reason` and `result.config.access`.|
 
-## Service lifecycle
+## Manage forwards and uninstall
 
-**Installed with the Windows setup EXE?** Open **Settings → Apps → Installed apps → rathole-x (home) → Uninstall**, or launch **Uninstall rathole-x (home)** from Start. Verify the name and confirm. Save the displayed backup path. Other services are left alone. For a CLI installation, use `guide uninstall` or the commands below.
+**No reinstall is needed to change ports.** Each system service has one role, one matching config file and any number of forwards. From the PowerShell directory above, choose the action you need:
 
-Run these **only when needed** on the host you intend to change. `config remove` affects one forward; `service uninstall` removes a system service.
+|Task|Command|
+|---|---|
+|Add forwards to `home`|`.\rathole-x.exe guide add --name home`|
+|Remove one forward, keeping the service and config|`.\rathole-x.exe guide remove --name home`|
+|Restart the service, briefly interrupting all its forwards|`.\rathole-x.exe service restart --name home`|
 
-```powershell
-.\rathole-x.exe service restart --name home
-.\rathole-x.exe config remove ssh --name home
-.\rathole-x.exe service uninstall --name home
-```
+To add a batch, leave the next forward name blank to review and save. Dots appear as you paste a token. Changes to forwards hot-reload. Editing one host does not update its peer.
 
-**Uninstall always backs up the config to a private directory under the system temp directory, prints its path, and deletes the original.** If backup fails, uninstall stops before removing any services. `--all` backs up all registered service configs first and also removes their shared binary. To clean up an old config without a registration, explicitly use `service uninstall --name NAME` or `-c FILE`.
+**Installed with the Windows EXE?** Open **Settings → Apps → Installed apps → rathole-x (home) → Uninstall**, or launch **Uninstall rathole-x (home)** from Start. Check the name, confirm and copy the displayed backup path. For a CLI installation, run `.\rathole-x.exe guide uninstall`.
 
-- Temporary files can be cleared automatically. The backup contains real tokens and keys; move it to secure storage. To recover, reinstall the same role and use `config import "PATH_TO_BACKUP" --name home` to import supported settings and forwards.
-- With `--json --yes`, read `result.backup_path` for one service, or `result.backups[].backup_path` with `--all`. A missing config produces `null` and does not block uninstall. `--yes` skips confirmation, not backup.
-- To upgrade, run `.\rathole-x.exe upgrade` **from the verified new binary**. It stops the installed services, replaces the shared binary and restarts them. It does not download a release.
-- Windows uses SCM with `LocalService` and a restricted service SID. Configs under `%ProgramData%\rathole-x` are readable by local users, but only administrators can edit them by default. `--allow-user-config` explicitly allows non-admin edits; use it only on a trusted host.
-- **Linux:** use the same commands with `sudo ./rathole-x` for service actions and protected edits, and `./rathole-x status relay` for inspection. The CLI detects systemd or OpenRC, installs the protected binary under `/usr/local/lib/rathole-x`, and runs it as the non-login `rathole-x` account. Managed configs live in `/etc/rathole-x`. See [Linux service design](docs/linux-service.md).
+> **Uninstall deletes the original config.** If the file exists, it is first backed up to a private folder under the system temporary directory. A failed backup stops the uninstall. Move backups to secure storage promptly: they contain tokens and keys. Removing `home` leaves other services alone.
+
+<details>
+<summary>Config locations, upgrades, recovery and bulk removal</summary>
+
+- Windows uses `%ProgramData%\rathole-x\home.toml`; Linux uses `/etc/rathole-x/home.toml`. There is no implicit `default.toml`. `version.toml` is directory metadata. Inspect older files with `status -c FILE`. Unregistered configs are never selected automatically.
+- The CLI command `service install client --name home` can reuse a valid config of the same role. Alternatively, `-c C:\relays\home.toml` supplies the service name from the filename. If both options are given, the names must match. Use a dedicated service directory.
+- Windows services use `LocalService` and restricted service SIDs. Managed configs are readable by local users, but only administrators can edit them by default. Use `--allow-user-config` only on trusted hosts.
+- To upgrade, run `.\rathole-x.exe upgrade` from the extracted, verified **new ZIP**. This stops all installed services, replaces the shared binary and restarts them. It does not download a release.
+- To recover, use the CLI to reinstall the same role, then run `config import "PATH_TO_BACKUP" --name home` to restore supported settings and forwards. Import skips existing forward names.
+- `service uninstall --all` backs up all registered configs before uninstalling services and removing the shared binary. Use `service uninstall -c FILE` explicitly for unregistered file cleanup. `--yes` bypasses confirmation, not backup. JSON reports `result.backup_path` or `result.backups[].backup_path`, with `null` for a missing file.
+
+</details>
 
 ## Config schema versioning
 
@@ -174,7 +155,9 @@ On Windows, `status` also queries an ACL-protected **local-only, read-only** nam
 
 ## CLI reference
 
-Prefer explicit flags? This is an alternative for two existing services without an SSH forward. Supply the server token through a protected environment variable on the client. Command arguments can be visible to other processes; prefer `guide add ssh --name home` for a hidden prompt.
+Run `.\rathole-x.exe --help` for examples or `.\rathole-x.exe help guide` for interactive tasks. Colors follow the terminal by default. Use `--color always` to force color or `--color never` to disable it. `--json` is always plain.
+
+The following is an **alternative to the installer**, only for two existing services without an `ssh` forward. Transfer the generated server token securely and set `RATHOLE_TOKEN` on the client. Command arguments can be visible to other processes; prefer `guide add ssh --name home` for a hidden prompt.
 
 ```powershell
 # VPS: --yes generates a token when omitted
@@ -206,9 +189,14 @@ Prefer explicit flags? This is an alternative for two existing services without 
 
 ---
 
-> The following is the original README (upstream rathole documentation)
+<details>
+<summary>Upstream rathole reference (legacy commands and hand-written TOML, not rathole-x setup instructions)</summary>
 
----
+## rathole
+
+![rathole-logo](./docs/img/rathole-logo.png)
+
+The following material from [upstream rathole](https://github.com/rapiz1/rathole) is retained for configuration and benchmark reference. To install this fork, use the [Windows quick installer](#windows-quick-installer) or [Linux guide](#linux-and-portable-windows) above.
 
 <!-- TOC -->
 
@@ -220,7 +208,7 @@ Prefer explicit flags? This is an alternative for two existing services without 
     - [Tuning](#tuning)
   - [Benchmark](#benchmark)
   - [Planning](#planning)
-- [rathole-x (fork)](#rathole-x-fork)
+- [rathole-x](#rathole-x)
 
 <!-- /TOC -->
 
@@ -231,66 +219,6 @@ Prefer explicit flags? This is an alternative for two existing services without 
 - **Security** Tokens of services are mandatory and service-wise. The server and clients are responsible for their own configs. With the optional Noise Protocol, encryption can be configured at ease. No need to create a self-signed certificate! TLS is also supported.
 - **Hot Reload** Services can be added or removed dynamically by hot-reloading the configuration file. HTTP API is WIP.
 
-
-## CLI quick start (rathole-x)
-
-The `rathole-x` binary is fully subcommand-based; running it bare prints the help. Start the daemon with `run -c` (the upstream positional `./rathole config.toml` form is not supported in this fork).
-
-```bash
-# Add forwarding services repeatedly; set the client control-channel server
-# once per client config before its first add.
-./rathole-x config set --client --remote-addr myserver.com:2333
-./rathole-x config add --client "name:my_nas_ssh;local:127.0.0.1:22"
-./rathole-x config add --client "name:database;local:127.0.0.1:5432"
-
-# Tune [client]/[server] global fields and transports without editing the file
-./rathole-x config set --server --bind-addr 0.0.0.0:2333 --noise            # generates a noise keypair
-./rathole-x config set --client --remote-addr myserver.com:2333 --noise-key <SERVER_PUBLIC_KEY>
-./rathole-x config set --server --transport tls --pkcs12 identity.pfx --pkcs12-password 1234
-./rathole-x config set --client --default-token shared --heartbeat-timeout 60
-
-# Show the service state and configuration as a tree (--json for scripts)
-./rathole-x status
-./rathole-x status --json
-
-# Inspect and edit the config it maintains
-./rathole-x config list -c config.toml
-./rathole-x config remove my_nas_ssh -c config.toml
-
-# Migrate an upstream rathole / old rathole-x config file: supported fields
-# and services are copied in, existing entries are never overwritten, and
-# unknown keys are reported as ignored.
-./rathole-x config import old.toml --name home-nas
-
-# --json writes exactly one envelope to stdout:
-# {"ok":true,"result":...} or {"ok":false,"error":{"message":"..."}}.
-# Confirmation-required actions need --yes in JSON/unattended use.
-./rathole-x config add --client "name:my_nas_ssh;local:127.0.0.1:22" --json
-
-# Batch-add several services in one write; add remains repeatable for later ports.
-./rathole-x config add --client "name:nas;local:127.0.0.1:22" \
-  --client "name:db;local:127.0.0.1:5432"
-
-# Generate a noise keypair (replaces the removed --genkey flag)
-./rathole-x genkey
-
-# A run process selects exactly one role. A hand-written dual-section config
-# requires --server or --client; production services remain separate.
-./rathole-x run --server -c server.toml
-# Install named services: exactly one role per service, one config file per
-# service. A role-specific skeleton config is created automatically.
-./rathole-x service install server --yes --name relay
-./rathole-x service install client --yes --name home-nas
-
-# Grant normal users write access to the config: the CLI detects the
-# permission at runtime and skips UAC. No policy file is stored.
-./rathole-x service install server --yes --name relay --allow-user-config
-
-# Uninstall backs up each config in the system temp directory and removes the original.
-# Save the reported backup paths. The last service also removes version.toml.
-./rathole-x service uninstall --yes --name relay
-./rathole-x service uninstall --yes --name home-nas
-```
 
 ## Quickstart
 
@@ -466,3 +394,5 @@ For more details, see the separate page [Benchmark](./docs/benchmark.md).
 - [ ] HTTP APIs for configuration
 
 [Out of Scope](./docs/out-of-scope.md) lists features that are not planned to be implemented and why.
+
+</details>
